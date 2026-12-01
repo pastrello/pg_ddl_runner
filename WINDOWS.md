@@ -83,3 +83,46 @@ Na aba **Actions** do GitHub existe o workflow manual `Windows — testes e EXE`
 - `password authentication failed`: corrigir credencial libpq; não passe senha no comando nem envie arquivo de senhas ao suporte.
 - Para interromper: Ctrl+C; consulte `status` antes de repetir `apply`. Não há rollback global. A retomada depende do mesmo arquivo, esquema, usuário e ID.
 - Na 0.5.1, o relatório HTML é **manual** (subcomando `report`); a proposta de relatório automático da 0.5.2 não foi implementada nesta adaptação Windows.
+
+### Exceção restrita de interface VARCHAR na view (fix1)
+
+No Windows, use a mesma opção explícita: `--allow-view-varchar-bound public.movprodd13.mprd_piscofinsenttransacao` em `apply`, com `--dependency-policy rebuild-views`. O padrão continua estrito.
+
+### Análise automática de UNION ALL (experimental)
+
+Disponível também no Windows a opção `--view-interface-policy verified-union`
+com `--dependency-policy rebuild-views`; exemplo:
+
+```powershell
+.\pgddl.cmd apply "C:\dados\atualizacao.ddl" `
+  -H localhost -p 5333 -U postgres -d erp `
+  --dependency-policy rebuild-views `
+  --view-interface-policy verified-union --max-steps 1
+```
+
+O padrão é `strict`. A detecção exige `SELECT` direto de tabelas comuns
+qualificadas por schema e ramos `UNION ALL` simples; não pode garantir a
+compatibilidade de aplicações com a nova interface `VARCHAR(N)`. Faça teste em
+clone e revise a auditoria. Sem homologação nativa Windows/PG15 neste pacote.
+
+A variante `union2` admite aliases de tabela e o marcador final de origem
+`'nome_tabela'::text AS optional` em views mensais, mediante prova estrita;
+interfaces e checkpoints têm as mesmas regras do Linux.
+
+### Índices existentes equivalentes (`0.5.1-index1`)
+
+O Windows aceita a mesma política da CLI Linux. Exemplo:
+
+```cmd
+pgddl.cmd apply -H localhost -p 5333 -U postgres -d erp --existing-index-policy verify --dependency-policy rebuild-views --view-interface-policy verified-union --max-steps 1 comandos-golf-508.ddl
+```
+
+O padrão continua sendo `stop`. Veja `RELEASE-NOTES-INDEX1.md`; índices divergentes não recebem checkpoint, e o reconhecimento automático aparece separado do `ack` manual no relatório.
+
+## Políticas adicionais da versão 0.5.2
+
+A aplicação Windows suporta `--existing-index-policy verify` e a opção explícita
+`--index-name-conflict-policy rename-verified`, bem como as políticas de views.
+Veja `RELEASE-NOTES-0.5.2.md` e `SOLUCAO-DE-PROBLEMAS.md`. O padrão continua
+conservador; a integração com servidor PostgreSQL partindo do Windows precisa
+ser homologada no ambiente final.

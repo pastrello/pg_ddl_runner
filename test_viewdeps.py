@@ -26,6 +26,119 @@ class ViewDependencyTests(unittest.TestCase):
         self.assertTrue(viewdeps.interface_ok(old,new)); self.assertFalse(viewdeps.interface_ok(new,old))
         self.assertFalse(viewdeps.interface_ok(old,[(1,'name',25,-1,100,'text',None,False)]))
         self.assertFalse(viewdeps.interface_ok(old,[(1,'name',1043,44,101,'character varying(40)',None,False)]))
+    def test_bounded_varchar_explicit_approval_only(self):
+        old=[(75,'mprd_piscofinsenttransacao',1043,-1,100,'character varying',None,False)]
+        new=[(75,'mprd_piscofinsenttransacao',1043,20,100,'character varying(16)',None,False)]
+        approval={'mprd_piscofinsenttransacao'}
+        self.assertFalse(viewdeps.interface_ok(old,new))
+        self.assertTrue(viewdeps.interface_ok(old,new,approval))
+        self.assertFalse(viewdeps.interface_ok(old,new,{'outro_campo'}))
+        # Explicit permission does not authorize a different type, changed name,
+        # changed collation, shortened bounded varchar or non-positive length.
+        self.assertFalse(viewdeps.interface_ok(old,[(75,'mprd_piscofinsenttransacao',25,-1,100,'text',None,False)],approval))
+        self.assertFalse(viewdeps.interface_ok(old,[(75,'outro',1043,20,100,'character varying(16)',None,False)],approval))
+        self.assertFalse(viewdeps.interface_ok(old,[(75,'mprd_piscofinsenttransacao',1043,20,101,'character varying(16)',None,False)],approval))
+        self.assertFalse(viewdeps.interface_ok(old,[(75,'mprd_piscofinsenttransacao',1043,4,100,'character varying(0)',None,False)],approval))
+        before=[(75,'mprd_piscofinsenttransacao',1043,24,100,'character varying(20)',None,False)]
+        after=[(75,'mprd_piscofinsenttransacao',1043,16,100,'character varying(12)',None,False)]
+        self.assertFalse(viewdeps.interface_ok(before,after,approval))
+
+    def test_approval_cannot_hide_other_drift(self):
+        old=dict(schema='public',name='movprodd13',issues=[],columns=[(75,'mprd_piscofinsenttransacao',1043,-1,100,'character varying',None,False)],acl=[(0,'owner','app','SELECT',False)],options=[],comment=None,definition='SELECT x')
+        new=dict(old,columns=[(75,'mprd_piscofinsenttransacao',1043,20,100,'character varying(16)',None,False)],acl=[])
+        changes=viewdeps.validation_differences(old,new,{'mprd_piscofinsenttransacao'})
+        self.assertEqual(len(changes),1)
+        self.assertTrue(changes[0].startswith('ACL:'))
+        self.assertEqual(viewdeps.validation_differences(old,dict(new,acl=old['acl']),{'mprd_piscofinsenttransacao'}),[])
+
+    def test_process_approved_varchar_emits_audit_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn=Mock(); conn.execute.return_value.fetchone.side_effect=[('public',),(True,),(99,)]
+            node=dict(oid=42,schema='public',name='movprodd13',owner='erp',kind='v')
+            before=dict(node,issues=[],columns=[(75,'mprd_piscofinsenttransacao',1043,-1,100,'character varying',None,False)],
+                        acl=[],options=[],comment=None,definition='SELECT x FROM a UNION ALL SELECT x FROM b')
+            after=dict(before,columns=[(75,'mprd_piscofinsenttransacao',1043,20,100,'character varying(16)',None,False)])
+            args=types.SimpleNamespace(lock_timeout=3,_hierarchy=False,
+                   _rediscover=Mock(return_value=([node],[])),
+                   allow_view_varchar_bound=['public.movprodd13.mprd_piscofinsenttransacao'])
+            step=types.SimpleNamespace(number=1167,sql='ALTER TABLE movprodd1213 ALTER COLUMN x TYPE varchar(16)')
+            manifest=types.SimpleNamespace(digest='abc123')
+            fake_sql=types.SimpleNamespace(SQL=lambda x:x)
+            with patch.dict(sys.modules,{'psycopg':types.SimpleNamespace(sql=fake_sql)}), \
+                 patch.object(viewdeps,'snapshot',side_effect=[before,before,after]), \
+                 patch.object(viewdeps,'qname',return_value='public.movprodd13'), \
+                 patch.object(viewdeps,'statements',return_value=[]), \
+                 patch.object(viewdeps,'report'), \
+                 patch.object(viewdeps,'write_backup',return_value=tmp):
+                with self.assertLogs('pgddl',level='WARNING') as logs:
+                    self.assertEqual(viewdeps.process(conn,[node],[],args,step,manifest,rebuild=True),tmp)
+            record=Path(tmp)/'approved-view-interface-step-1167-view-001.json'
+            self.assertTrue(record.exists())
+            info=json.loads(record.read_text())
+            self.assertEqual(info['manifest_sha256'],'abc123')
+            self.assertEqual(info['changes'][0]['before_typmod'],-1)
+            self.assertEqual(info['changes'][0]['after_typmod'],20)
+            self.assertIn('EXPLICITAMENTE AUTORIZADA',' '.join(logs.output))
+
+    def test_process_verified_union_rebuild_and_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn=Mock()
+            # current_search_path, is_superuser, new_view_oid; source catalog rows
+            conn.execute.return_value.fetchone.side_effect=[('public',),(True,),(99,),
+                (70,'r',1043,20,100),(71,'r',1043,20,100)]
+            node=dict(oid=42,schema='public',name='movprodd14',owner='erp',kind='v')
+            before=dict(node,issues=[],columns=[(1,'c',1043,-1,100,'character varying',None,False)],
+                acl=[],options=[],comment=None,
+                definition='SELECT a.c FROM public.a UNION ALL SELECT b.c FROM public.b')
+            after=dict(before,columns=[(1,'c',1043,20,100,'character varying(16)',None,False)])
+            args=types.SimpleNamespace(lock_timeout=3,_hierarchy=False,
+                _rediscover=Mock(return_value=([node],[])),
+                allow_view_varchar_bound=[],view_interface_policy='verified-union',
+                _changed_table_oid=70,_changed_column='c',
+                _changed_request_type='character varying(16)')
+            step=types.SimpleNamespace(number=2236,sql='ALTER TABLE a ALTER COLUMN c TYPE VARCHAR(16)')
+            manifest=types.SimpleNamespace(digest='sha-hash')
+            fake_sql=types.SimpleNamespace(SQL=lambda x:x)
+            with patch.dict(sys.modules,{'psycopg':types.SimpleNamespace(sql=fake_sql)}), \
+                 patch.object(viewdeps,'snapshot',side_effect=[before,before,after]), \
+                 patch.object(viewdeps,'qname',return_value='public.movprodd14'), \
+                 patch.object(viewdeps,'statements',return_value=[]), \
+                 patch.object(viewdeps,'report'), \
+                 patch.object(viewdeps,'write_backup',return_value=tmp):
+                with self.assertLogs('pgddl',level='WARNING') as logs:
+                    self.assertEqual(viewdeps.process(conn,[node],[],args,step,manifest,rebuild=True),tmp)
+            info=json.loads((Path(tmp)/'approved-view-interface-step-2236-view-001.json').read_text())
+            self.assertEqual(info['changes'][0]['authorization'],'verified-union')
+            self.assertEqual(len(info['changes'][0]['verified_sources']),2)
+            self.assertIn('AUTOMATICAMENTE COMPROVADA',' '.join(logs.output))
+
+    def test_process_verified_union_strict_fallback_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn=Mock()
+            conn.execute.return_value.fetchone.side_effect=[('public',),(True,),(99,)]
+            node=dict(oid=42,schema='public',name='movprodd14',owner='erp',kind='v')
+            before=dict(node,issues=[],columns=[(1,'c',1043,-1,100,'character varying',None,False)],
+                acl=[],options=[],comment=None,definition='SELECT a.c FROM public.a UNION ALL SELECT b.c FROM public.b WHERE c IS NOT NULL')
+            after=dict(before,columns=[(1,'c',1043,20,100,'character varying(16)',None,False)])
+            args=types.SimpleNamespace(lock_timeout=3,_hierarchy=False,
+                _rediscover=Mock(return_value=([node],[])),view_interface_policy='verified-union',
+                allow_view_varchar_bound=[],_changed_table_oid=70,
+                _changed_column='c',_changed_request_type='character varying(16)')
+            step=types.SimpleNamespace(number=2236,sql='ALTER TABLE a ALTER COLUMN c TYPE VARCHAR(16)')
+            manifest=types.SimpleNamespace(digest='sha-hash')
+            fake_sql=types.SimpleNamespace(SQL=lambda x:x)
+            with patch.dict(sys.modules,{'psycopg':types.SimpleNamespace(sql=fake_sql)}), \
+                 patch.object(viewdeps,'snapshot',side_effect=[before,before,after]), \
+                 patch.object(viewdeps,'qname',return_value='public.movprodd14'), \
+                 patch.object(viewdeps,'statements',return_value=[]), \
+                 patch.object(viewdeps,'report'), \
+                 patch.object(viewdeps,'write_backup',return_value=tmp):
+                with self.assertRaisesRegex(viewdeps.DependencyError,'Validação de view divergente'):
+                    viewdeps.process(conn,[node],[],args,step,manifest,rebuild=True)
+            self.assertFalse((Path(tmp)/'approved-view-interface-step-2236-view-001.json').exists())
+            detail=json.loads((Path(tmp)/'validation-step-2236-view-001.json').read_text())
+            self.assertIn('análise UNION ALL:', ' '.join(detail['reasons']))
+
     def test_diagnostic_backup_unique_and_matview_only(self):
         with tempfile.TemporaryDirectory() as directory:
             args=types.SimpleNamespace(backup_dir=directory,dbname='erp',schema='public')
@@ -64,5 +177,28 @@ class ViewDependencyTests(unittest.TestCase):
             with self.assertRaisesRegex(viewdeps.DependencyError,'Metadados mudaram'):
                 viewdeps.process(conn,[node],[],args,step,None,rebuild=True)
         self.assertFalse(any(str(c.args[0]).startswith('DROP VIEW') for c in conn.execute.call_args_list))
+
+
+    def test_diagnostic_identifies_union_varchar_typmod(self):
+        before=dict(schema='public',name='movprodd13',issues=[],columns=[(75,'mprd_piscofinsenttransacao',1043,-1,100,'character varying',None,False)],acl=[],options=[],comment=None,definition='SELECT x FROM a UNION ALL SELECT x FROM b')
+        after=dict(before,columns=[(75,'mprd_piscofinsenttransacao',1043,20,100,'character varying(16)',None,False)])
+        self.assertFalse(viewdeps.interface_ok(before['columns'],after['columns']))
+        differences=viewdeps.validation_differences(before,after)
+        self.assertEqual(len(differences),1)
+        self.assertIn('typmod=-1',differences[0]);self.assertIn('typmod=20',differences[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            output=viewdeps.write_validation_diagnostic(tmp,types.SimpleNamespace(number=1167),1,before,after,differences)
+            info=json.loads(Path(output).read_text(encoding='utf-8'))
+            self.assertEqual(info['step'],1167);self.assertEqual(info['old_columns'][0]['typmod'],-1)
+            self.assertEqual(info['new_columns'][0]['typmod'],20)
+            if os.name!='nt': self.assertEqual(Path(output).stat().st_mode & 0o777,0o600)
+
+    def test_diagnostic_detects_other_drift(self):
+        original=dict(schema='public',name='v',issues=[],columns=[],acl=[(0,'owner','reader','SELECT',False)],options=[],comment=None,definition='SELECT 1')
+        recreated=dict(original,acl=[],definition='SELECT 2')
+        labels=viewdeps.validation_differences(original,recreated)
+        self.assertEqual(len(labels),2)
+        self.assertTrue(any(label.startswith('ACL:') for label in labels))
+        self.assertTrue(any(label.startswith('definição:') for label in labels))
 
 if __name__=='__main__': unittest.main()

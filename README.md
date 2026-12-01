@@ -1,6 +1,111 @@
-# PG DDL Runner 0.5.1
+# PG DDL Runner 0.5.2
 
 Executor de arquivos DDL recorrentes do fornecedor do ERP para PostgreSQL. Mantém a ordem original, confirma cada comando separadamente e registra seu checkpoint no mesmo banco e na mesma transação. Não substitui backup, revisão do SQL, teste em clone ou janela de manutenção. Não oferece rollback global nem modifica o arquivo do fornecedor.
+
+## Versão principal candidata: 0.5.2 (Linux e Windows)
+
+A versão 0.5.2 reúne a execução sequencial com checkpoints, reconstrução
+controlada de views, validação de UNION ALL (`verified-union`) e reconhecimento
+conservador de índices existentes (`--existing-index-policy verify`).
+
+**Novo, opcional:** quando o nome pedido por um índice simples já pertence a
+índice comum de **outra tabela**, `--index-name-conflict-policy rename-verified`
+cria o índice na tabela correta sob um nome alternativo determinístico; não mexe
+no objeto existente e não muda a regra de unicidade. Exige `--existing-index-policy
+verify`. O nome efetivo e as provas de catálogo ficam no histórico. Sem essa
+opção, o conflito continua bloqueado.
+
+```bash
+./pgddl apply /software/comandos-golf-508.ddl -H localhost -p 5333 -U postgres -d erp \
+  --dependency-policy rebuild-views \
+  --view-interface-policy verified-union \
+  --existing-index-policy verify \
+  --index-name-conflict-policy rename-verified \
+  --max-steps 1
+```
+
+As políticas default permanecem `strict` e `stop`; não existe bypass silencioso.
+Leia [RELEASE-NOTES-0.5.2.md](RELEASE-NOTES-0.5.2.md) para critérios exatos e
+[SOLUCAO-DE-PROBLEMAS.md](SOLUCAO-DE-PROBLEMAS.md) para mensagens e soluções
+operacionais. A conclusão de 5.046 passos foi informada no laboratório usando
+variantes anteriores; esta versão consolidada ainda requer uma execução de
+homologação em PostgreSQL real e Windows.
+
+## Verificação automática de interfaces em UNION ALL — 0.5.1-union2 (experimental)
+
+**Ampliação union2 (passo 3027, view `public.movprodd_2024`):** o verificador
+reconhece `FROM public.tabela a` com `SELECT a.coluna` e a coluna adicional
+final `'nome_tabela'::text AS optional` (o valor deve coincidir com o nome
+real da tabela em cada ramo). A coluna alterada pelo DDL precisa continuar
+sendo uma referência direta e não pode ser a coluna de marcador. Todas as
+comparações de catálogo e o rollback continuam obrigatórios. A estrutura real
+de 2024, com 12 ramos e 168 colunas, foi analisada localmente; a integração
+no PostgreSQL 15.20 segue pendente. Sem a opção `verified-union` nada é
+liberado automaticamente.
+
+O caso de views anuais que fazem `UNION ALL` das tabelas mensais agora pode ser
+avaliado automaticamente, **sem listar manualmente cada ano ou coluna**.
+A opção é **explícita por execução**, não muda os defaults conservadores e exige
+`--dependency-policy rebuild-views`:
+
+```bash
+./pgddl apply /software/comandos-golf-508.ddl -H localhost -p 5333 -U postgres -d erp \
+  --dependency-policy rebuild-views \
+  --view-interface-policy verified-union \
+  --max-steps 1
+```
+
+Após homologar os primeiros passos em um **clone**, pode-se remover `--max-steps 1`
+para permitir que o runner continue a partir dos checkpoints existentes.
+Não altere o DDL original, nem use `ack` ou execute `restore-views.sql` quando a
+view já existe e foi preservada pelo rollback. O comando `apply` pode modificar
+dados de catálogo, bloquear tabelas e recriar views; programe janela de manutenção.
+
+### O que é comprovado antes de autorizar
+
+- O PostgreSQL identifica a cadeia de views dependentes; a definição retornada
+  por `pg_get_viewdef` deve ser **inteiramente** reconhecida como `SELECT tabela.coluna,
+  ... FROM schema.tabela UNION ALL ...`, com dois ou mais ramos; permite
+  aliases simples em cada FROM e, exclusivamente como última coluna, o marcador
+  literal `'nome_tabela'::text AS optional` (exigido que corresponda ao nome
+  da tabela fonte). JOINs, WHERE, GROUP BY, subconsultas, casts nas colunas
+  de dados, funções e UNION DISTINCT continuam recusados.
+- A coluna que mudou de `VARCHAR` sem limite (`typmod=-1`) para `VARCHAR(N)`
+  deve ser diretamente a coluna **do mesmo nome** em cada tabela participante,
+  na mesma posição do SELECT. Essa é uma sublinguagem restrita, não um parser SQL geral.
+- Após o DDL, dentro da transação, o runner consulta `pg_class`, `pg_namespace`
+  e `pg_attribute` para cada origem. São obrigatórias tabelas comuns `relkind=r`,
+  mesmo tipo OID 1043, mesmo `atttypmod` e collation da view. A tabela e a coluna
+  alteradas pelo comando DDL devem pertencer a esses ramos e o novo tipo precisa
+  corresponder exatamente ao tipo solicitado no DDL.
+- Nome e ordem das colunas, OID de tipos, privilégios, owner, comentários,
+  opções, definição SQL e outras colunas continuam sujeitos à validação original.
+  O validador **não aceita** outras diferenças de tipo ou alterações simultâneas
+  não comprovadas.
+- Se qualquer prova falhar, mantém `DEPENDENCY STOP`, JSON de diagnóstico e
+  rollback do passo, com checkpoint preservado. Materialized views, herança e
+  partições continuam bloqueadas pela rotina de reconstrução.
+- Se a prova passar, grava aviso e JSON privado
+  `approved-view-interface-step-XXXX-view-YYY.json` com a origem, modo de
+  autorização, colunas e tipos. Não altera o histórico de checkpoints.
+
+**Risco residual:** a view passa a anunciar `VARCHAR(N)` em vez de `VARCHAR`
+sem limite. Mesmo que a mudança decorra de tipos já uniformizados nas origens,
+clientes que inspecionam metadados podem depender do contrato antigo. O modo
+`verified-union` *não comprova compatibilidade de aplicações externas*.
+Recomenda-se validá-las antes de aceitar essa política em produção.
+
+Padrões: `--view-interface-policy strict` (nenhuma autorização automática);
+`--allow-view-varchar-bound schema.view.coluna` continua disponível para
+exceções manuais, em conjunto com `rebuild-views`. Se a definição de `UNION ALL`
+for mais complexa que a sublinguagem suportada, ela **não será liberada**
+automaticamente. O módulo usa somente a biblioteca padrão do Python e SQL
+parametrizado via Psycopg; não foi adicionada dependência externa de parser.
+
+**Homologação:** testes unitários locais aprovados, incluindo cenários negativos.
+A validação real do passo 1167 com autorização manual já foi relatada pelo
+usuário, mas **este modo automático não foi ainda executado contra o PostgreSQL 15.20**.
+Esta variante não altera a série oficial 0.5.1 no branch `main` até homologação.
 
 ## Windows — distribuição compatível 0.5.1
 
@@ -15,6 +120,38 @@ O mesmo núcleo agora funciona no Windows via `install-windows.cmd` e `pgddl.cmd
 ```
 
 No Windows, logs, backups e relatórios ficam em `%LOCALAPPDATA%\PGDDL\`, podendo ser alterados com `PGDDL_STATE_HOME`. O Windows deve usar conexão TCP e autenticação autorizada no servidor; o comportamento de socket Unix/peer do Linux não se aplica. Consulte [WINDOWS.md](WINDOWS.md) para instalação, pgpass.conf, caminhos, testes, segurança e compilação opcional do executável via GitHub Actions. **A integração PostgreSQL partindo de host Windows permanece pendente.** A versão 0.5.2 proposta para relatório automático/configuração não foi implementada aqui.
+
+## Correção controlada 0.5.1-fix1 — view VARCHAR sem limite -> VARCHAR(N)
+
+Foi identificado no PostgreSQL 15.20 (passo 1167) que, ao atualizar a última tabela mensal
+`movprodd1213` de `VARCHAR(12)` para `VARCHAR(16)`, a view `public.movprodd13`
+que combina 12 tabelas com `UNION ALL` passa de `VARCHAR` sem limite (`typmod=-1`)
+para `VARCHAR(16)` (`typmod=20`) na coluna `mprd_piscofinsenttransacao`.
+O diagnóstico fornecido mostrou **uma única mudança entre 125 colunas**, ACLs
+inalteradas (28), definição SQL inalterada e nenhuma outra divergência.
+
+Por padrão, o runner **continua recusando** a restrição da interface da view.
+Após revisar o impacto nos clientes, é possível autorizar exclusivamente uma
+coluna por nome totalmente qualificado:
+
+```bash
+./pgddl apply /software/comandos-golf-508.ddl -H localhost -p 5333 -U postgres -d erp \
+  --dependency-policy rebuild-views \
+  --allow-view-varchar-bound public.movprodd13.mprd_piscofinsenttransacao \
+  --max-steps 1
+```
+
+A exceção só cobre `VARCHAR` nativo sem comprimento -> `VARCHAR(N)`, preservando
+nome, ordem, OID do tipo, collation, comentários e defaults; continua rejeitando
+alterações de ACL, opções, definição ou qualquer outra coluna. Cada aprovação
+é registrada com aviso explícito no log e em arquivo JSON privado junto ao
+backup das views. Não use `ack`, nem rode `restore-views.sql` quando a view existe
+após rollback. O campo de saída da view passará a anunciar limite 16; mesmo que
+nenhum dado seja truncado, clientes com contrato rígido de metadados podem ser
+afetados. Validar em clone antes de qualquer ambiente produtivo.
+
+A variante fix1 foi testada com unit tests locais; não houve integração com o
+PostgreSQL 15 real neste ambiente. Não publica automaticamente no GitHub.
 
 ## Novidades 0.5.1 — ajuda da linha de comando
 
@@ -270,3 +407,17 @@ createdb pgddl_test
 ```
 
 A integração cria vários objetos e histórico de teste em `pgddl_test`, deliberadamente preservados. Nunca indique um banco real. Remova o banco descartável quando não precisar mais dele, somente após confirmar o servidor e nome. O teste está incluído mas não foi executado no ambiente de criação (não há PostgreSQL/psycopg disponíveis).
+
+## Reconhecimento de índices já existentes (`0.5.1-index1`, experimental)
+
+Em uma migração retomável, `CREATE INDEX` pode encontrar um índice com o mesmo nome. Para tratar **apenas os índices B-tree simples estruturalmente equivalentes**, use:
+
+```bash
+./pgddl apply -H localhost -p 5333 -U postgres -d erp \
+  --dependency-policy rebuild-views \
+  --view-interface-policy verified-union \
+  --existing-index-policy verify \
+  /software/comandos-golf-508.ddl
+```
+
+O padrão é `--existing-index-policy stop`: colisões continuam sendo erros. No modo `verify`, o runner compara tabela, colunas e ordem, unicidade, método, validade, collations, operator classes e propriedades relevantes. Se equivalentes, não recria o índice, mas registra um checkpoint auditado **como reconhecimento automático**, separado de `ack` manual no status/relatório. Se houver diferença, recusa; não aplica `IF NOT EXISTS` indiscriminado. Consulte [RELEASE-NOTES-INDEX1.md](RELEASE-NOTES-INDEX1.md) para critérios e limites. Recomendado testar com `--max-steps 1` em clone primeiro.

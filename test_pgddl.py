@@ -121,4 +121,33 @@ class Tests(unittest.TestCase):
             self.assertEqual(dry_run(None,args,m,('public','lab'),'postgres'),4)
             self.assertIn('COLUNA_EXISTENTE',' '.join(log.output))
 
+class ViewVarcharPolicyCLI(unittest.TestCase):
+    def test_cli_defaults_to_no_approvals(self):
+        import pgddl
+        parser=pgddl.build_parser()
+        args=parser.parse_args(['apply','arq.ddl','-d','erp'])
+        self.assertEqual(args.allow_view_varchar_bound,[])
+
+    def test_cli_accepts_explicit_qualified_approval(self):
+        import pgddl
+        parser=pgddl.build_parser()
+        args=parser.parse_args(['apply','arq.ddl','-d','erp','--dependency-policy','rebuild-views',
+            '--allow-view-varchar-bound','public.movprodd13.mprd_piscofinsenttransacao'])
+        self.assertEqual(args.allow_view_varchar_bound,['public.movprodd13.mprd_piscofinsenttransacao'])
+
 if __name__=='__main__': unittest.main()
+
+class VerifiedUnionCLI(unittest.TestCase):
+    def test_verified_union_requires_rebuild_policy(self):
+        import pgddl
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/'sample.ddl'
+            f.write_text('CREATE TABLE t(x int);')
+            self.assertEqual(pgddl.main(['apply',str(f),'-d','erp',
+                '--view-interface-policy','verified-union']), 1)
+
+    def test_verified_union_cli_with_rebuild_accepts_parser(self):
+        import pgddl
+        args=pgddl.build_parser().parse_args(['apply','x.ddl','-d','erp',
+            '--dependency-policy','rebuild-views','--view-interface-policy','verified-union'])
+        self.assertEqual(args.view_interface_policy,'verified-union')

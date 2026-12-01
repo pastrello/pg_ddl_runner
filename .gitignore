@@ -1,4 +1,4 @@
-# Python / ambientes virtuais
+# Python / virtual environments
 __pycache__/
 *.py[cod]
 .venv/
@@ -6,11 +6,8 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-*.egg-info/
-build/
-dist/
 
-# Dados locais, logs e configuração sensível
+# Local runtime and private configuration
 .env
 .env.*
 !.env.example
@@ -24,7 +21,10 @@ logs/
 *.sql
 *.dump
 
-# IDE
+# Packaging and editor files
+*.egg-info/
+build/
+dist/
 .idea/
 .vscode/
 .DS_Store

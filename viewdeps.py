@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import platform_paths
+import union_validator
 import logging
 
 LOG = logging.getLogger('pgddl')
@@ -174,14 +175,84 @@ def write_backup(conn, nodes, edges, args, step, manifest, reason=None):
     return str(directory)
 
 
-def interface_ok(old,new):
-    # Existing names, types and collation, except a widening of built-in varchar.
-    if len(old)!=len(new): return False
-    for a,b in zip(old,new):
-        if a[:3]!=b[:3] or a[4]!=b[4] or a[6:]!=b[6:]: return False
-        if a[3]!=b[3] and not (a[2]==1043 and a[3]>=4 and (b[3]>=a[3] or b[3]==-1)): return False
+def _approved_varchar_bound(a, b, approved_columns):
+    """Only the explicit varchar-without-typmod -> varchar(N) transition.
+
+    Even with approval, no other attribute (including base type, collation,
+    position, name, default or comment) may change.
+    """
+    return (a[1] in approved_columns and a[2] == b[2] == 1043
+            and a[3] == -1 and b[3] >= 5)
+
+
+def interface_ok(old, new, approved_columns=()):
+    # Strict by default; existing widening of bounded varchar stays allowed.
+    # Optional exception MUST be scoped by the caller to a qualified view/column.
+    if len(old) != len(new): return False
+    for a, b in zip(old, new):
+        if a[:3] != b[:3] or a[4] != b[4] or a[6:] != b[6:]: return False
+        widened = (a[2] == b[2] == 1043 and a[3] >= 4
+                   and (b[3] >= a[3] or b[3] == -1))
+        if a[3] != b[3] and not widened and not _approved_varchar_bound(a, b, approved_columns):
+            return False
     return True
 
+
+
+def validation_differences(original, recreated, approved_columns=()):
+    """Classify differences without relaxing the existing safety predicate."""
+    from hashlib import sha256
+    issues=[]
+    if recreated['issues']:
+        issues.append('novas restrições de metadados: ' + ', '.join(recreated['issues']))
+    if not interface_ok(original['columns'], recreated['columns'], approved_columns):
+        old_cols=original['columns']; new_cols=recreated['columns']
+        changes=[]
+        for pos in range(max(len(old_cols),len(new_cols))):
+            if pos>=len(old_cols) or pos>=len(new_cols):
+                changes.append(f'quantidade de colunas {len(old_cols)} -> {len(new_cols)}');break
+            a,b=old_cols[pos],new_cols[pos]
+            if a[:3]!=b[:3] or a[3]!=b[3] or a[4]!=b[4] or a[6:]!=b[6:]:
+                changes.append(f'{a[1]}: {a[5]} [typmod={a[3]}] -> {b[5]} [typmod={b[3]}]')
+        issues.append('interface: ' + '; '.join(changes[:10]))
+    if original['acl']!=recreated['acl']:
+        from collections import Counter
+        a=Counter(map(tuple,original['acl'])); b=Counter(map(tuple,recreated['acl']))
+        missing=list((a-b).elements()); extra=list((b-a).elements())
+        issues.append(f'ACL: faltantes={missing[:8]!r}; adicionais={extra[:8]!r}; totais={sum((a-b).values())}/{sum((b-a).values())}')
+    if sorted(original['options'])!=sorted(recreated['options']):
+        issues.append(f'options: {original["options"]!r} -> {recreated["options"]!r}')
+    if original['comment']!=recreated['comment']:
+        issues.append('comentário da view alterado')
+    if original['definition']!=recreated['definition']:
+        a=original['definition'].encode('utf-8'); b=recreated['definition'].encode('utf-8')
+        issues.append(f'definição: SHA256 antigo={sha256(a).hexdigest()[:16]}, novo={sha256(b).hexdigest()[:16]} (SQL não exposto no log)')
+    return issues
+
+
+def write_validation_diagnostic(directory, step, view_number, old, new, reasons):
+    """Write private evidence OUTSIDE the rolled-back transaction, as view backup already does."""
+    import difflib
+    base=Path(directory)
+    record={
+      'step':step.number, 'view':old['schema']+'.'+old['name'],
+      'reasons':reasons,
+      'old_columns':[dict(position=c[0],name=c[1],type=c[5],type_oid=c[2],typmod=c[3],collation=c[4],comment=c[6],has_default=c[7]) for c in old['columns']],
+      'new_columns':[dict(position=c[0],name=c[1],type=c[5],type_oid=c[2],typmod=c[3],collation=c[4],comment=c[6],has_default=c[7]) for c in new['columns']],
+      'old_acl':old['acl'],'new_acl':new['acl'],
+      'old_options':old['options'],'new_options':new['options'],
+      'old_issues':old['issues'],'new_issues':new['issues'],
+      'definition_diff_first_200_lines':list(difflib.islice(difflib.unified_diff(
+          old['definition'].splitlines(),new['definition'].splitlines(),
+          fromfile='before',tofile='after',lineterm=''),200)) if old['definition'] != new['definition'] else [],
+    }
+    name=f'validation-step-{step.number:04d}-view-{view_number:03d}.json'
+    target=base/name
+    with os.fdopen(os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf-8') as f:
+        json.dump(record,f,ensure_ascii=False,indent=2,default=str)
+        f.write('\n'); f.flush(); os.fsync(f.fileno())
+    platform_paths.sync_directory(base)
+    return str(target)
 
 def process(conn, nodes, edges, args, step, manifest, rebuild=False):
     """Called inside caller's transaction; checkpoint remains in that transaction."""
@@ -208,6 +279,14 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
             if check_nodes!=nodes or check_edges!=edges: raise DependencyError('Grafo de views mudou; nenhuma alteração aplicada.')
     captured=[snapshot(conn,n) for n in nodes]
     for n in captured:
+        if rebuild and getattr(args, 'view_interface_policy', 'strict') == 'verified-union' and n['kind'] == 'v':
+            try:
+                branches = union_validator.parse_simple_union_all(n['definition'])
+            except union_validator.UnionProofError:
+                pass  # Not a supported simple UNION ALL: normal strict validation.
+            else:
+                LOG.info('VIEW UNION ALL CANDIDATA %s.%s: %d ramos, %d colunas; comprovação final somente após DDL',
+                         n['schema'], n['name'], len(branches), len(branches[0].columns))
         if n['kind']=='m': LOG.warning('!!! MATERIALIZED VIEW !!! %s.%s: índices=%d; conteúdo não exportado.',n['schema'],n['name'],len(n['indexes']))
         if n['issues']: LOG.warning('VIEW %s.%s: %s',n['schema'],n['name'],', '.join(n['issues']))
     path=write_backup(conn,captured,edges,args,step,manifest,reason)
@@ -242,10 +321,68 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
         LOG.info('VIEW BEGIN VALIDATE %s.%s',n['schema'],n['name'])
         oid=conn.execute('SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid=c.relnamespace WHERE ns.nspname=%s AND c.relname=%s',(n['schema'],n['name'])).fetchone()[0]
         new=snapshot(conn,dict(n,oid=oid))
-        if (new['issues'] or not interface_ok(n['columns'],new['columns']) or n['acl']!=new['acl'] or sorted(n['options'])!=sorted(new['options']) or n['comment']!=new['comment'] or n['definition']!=new['definition']):
-            raise DependencyError(f'Validação de view divergente: {n["schema"]}.{n["name"]}; rollback obrigatório.')
+        # Exact qualified approvals. The default is empty, thus strict.
+        approvals=set()
+        for qualified in getattr(args, 'allow_view_varchar_bound', ()):
+            schema, view, column = qualified.split('.')
+            if (schema, view) == (n['schema'], n['name']):
+                approvals.add(column)
+        # The optional auto-policy is restricted to a complete, deparsed,
+        # schema-qualified UNION ALL of direct column references. Every branch
+        # is verified in pg_catalog AFTER the DDL and BEFORE commit.
+        auto_sources={}
+        auto_failures=[]
+        if getattr(args,'view_interface_policy','strict') == 'verified-union':
+            for a,b in zip(n['columns'],new['columns']):
+                if a[3] == -1 and b[3] >= 5 and a[2] == b[2] == 1043 and a[1] not in approvals:
+                    try:
+                        origins=union_validator.prove_uniform_varchar(
+                            conn,n,new,a,b,
+                            changed_table_oid=getattr(args,'_changed_table_oid',None),
+                            changed_column=getattr(args,'_changed_column',None),
+                            requested_type=getattr(args,'_changed_request_type',None))
+                    except union_validator.UnionProofError as exc:
+                        auto_failures.append(f'{a[1]}: {exc}')
+                    else:
+                        approvals.add(a[1])
+                        auto_sources[a[1]]=origins
+        differences=validation_differences(n,new,approvals)
+        if differences and auto_failures:
+            differences.append('análise UNION ALL: ' + '; '.join(auto_failures[:8]))
+        if differences:
+            try:
+                report_path=write_validation_diagnostic(path,step,captured.index(n)+1,n,new,differences)
+            except OSError as exc:
+                report_path='indisponível'
+                LOG.warning('Não foi possível gravar o diagnóstico local da view: %s',exc)
+            LOG.error('VIEW DIVERGÊNCIAS %s.%s: %s',n['schema'],n['name'],' | '.join(differences))
+            LOG.error('VIEW DIAGNÓSTICO (arquivo privado, fora do rollback): %s',report_path)
+            raise DependencyError(f'Validação de view divergente: {n["schema"]}.{n["name"]}; diagnóstico={report_path}; rollback obrigatório.')
+        authorized=[]
         for a,b in zip(n['columns'],new['columns']):
-            if a[5]!=b[5]: LOG.warning('INTERFACE VIEW %s.%s.%s: %s -> %s',n['schema'],n['name'],a[1],a[5],b[5])
+            if _approved_varchar_bound(a,b,approvals):
+                mode = 'verified-union' if a[1] in auto_sources else 'manual'
+                record=dict(column=a[1],before=a[5],after=b[5],
+                            before_typmod=a[3],after_typmod=b[3],authorization=mode)
+                if mode == 'verified-union':
+                    record['verified_sources']=auto_sources[a[1]]
+                authorized.append(record)
+                LOG.warning('VIEW INTERFACE: restrição VARCHAR %s %s.%s.%s: %s -> %s; verifique consumidores',
+                            'AUTOMATICAMENTE COMPROVADA (UNION ALL)' if mode == 'verified-union' else 'EXPLICITAMENTE AUTORIZADA',
+                            n['schema'],n['name'],a[1],a[5],b[5])
+            elif a[5]!=b[5]:
+                LOG.warning('INTERFACE VIEW %s.%s.%s: %s -> %s',n['schema'],n['name'],a[1],a[5],b[5])
+        if authorized:
+            # Durable audit independent of the transaction; the view backup is
+            # already outside PostgreSQL. Do not silently accept a failed write.
+            audit_file=Path(path)/f'approved-view-interface-step-{step.number:04d}-view-{captured.index(n)+1:03d}.json'
+            audit_record=dict(step=step.number, view=n['schema']+'.'+n['name'], manifest_sha256=manifest.digest,
+                              changes=authorized, note='Alteração de contrato de metadados: autorizada por CLI ou por prova conservadora de UNION ALL; verifique consumidores externos')
+            with os.fdopen(os.open(audit_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf-8') as af:
+                json.dump(audit_record,af,ensure_ascii=False,indent=2)
+                af.write('\n');af.flush();os.fsync(af.fileno())
+            platform_paths.sync_directory(audit_file.parent)
+            LOG.warning('AUDITORIA DE ALTERAÇÃO AUTORIZADA: %s',audit_file)
         LOG.info('VIEW RECRIADA E VALIDADA %s.%s',n['schema'],n['name'])
     conn.execute("SELECT set_config('search_path',%s,true)",(before_path,))
     return path

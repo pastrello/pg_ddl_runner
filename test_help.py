@@ -32,6 +32,8 @@ class HelpTests(unittest.TestCase):
         a=pgddl.build_parser().parse_args(['apply','x.ddl','-d','erp'])
         self.assertEqual((a.schema,a.encoding,a.lock_timeout,a.statement_timeout,a.dependency_policy,a.lock_policy,a.retry_interval,a.retry_timeout,a.monitor_interval,a.max_steps),('public','auto',3,0,'stop','nowait',5,300,2,0))
         self.assertFalse(a.yes or a.continue_on_warning or a.verbose)
+        self.assertEqual(a.view_interface_policy,'strict')
+        self.assertEqual(a.allow_view_varchar_bound,[])
         self.assertIsNone(a.parallel_maintenance_workers)
         self.assertIsNone(a.maintenance_work_mem)
 
