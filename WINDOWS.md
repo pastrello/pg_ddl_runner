@@ -82,7 +82,7 @@ Na aba **Actions** do GitHub existe o workflow manual `Windows — testes e EXE`
 - `no pg_hba.conf entry`: configurar autenticação no servidor **sem abrir a rede indevidamente**.
 - `password authentication failed`: corrigir credencial libpq; não passe senha no comando nem envie arquivo de senhas ao suporte.
 - Para interromper: Ctrl+C; consulte `status` antes de repetir `apply`. Não há rollback global. A retomada depende do mesmo arquivo, esquema, usuário e ID.
-- Na 0.5.1, o relatório HTML é **manual** (subcomando `report`); a proposta de relatório automático da 0.5.2 não foi implementada nesta adaptação Windows.
+- Na 0.5.1, o relatório HTML é **manual** (subcomando `report`); o relatório automático continua fora do escopo desta versão consolidada.
 
 ### Exceção restrita de interface VARCHAR na view (fix1)
 

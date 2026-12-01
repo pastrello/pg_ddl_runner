@@ -2,7 +2,7 @@
 
 Executor de arquivos DDL recorrentes do fornecedor do ERP para PostgreSQL. Mantém a ordem original, confirma cada comando separadamente e registra seu checkpoint no mesmo banco e na mesma transação. Não substitui backup, revisão do SQL, teste em clone ou janela de manutenção. Não oferece rollback global nem modifica o arquivo do fornecedor.
 
-## Versão principal candidata: 0.5.2 (Linux e Windows)
+## Versão principal: 0.5.2 (Linux e Windows)
 
 A versão 0.5.2 reúne a execução sequencial com checkpoints, reconstrução
 controlada de views, validação de UNION ALL (`verified-union`) e reconhecimento
@@ -105,7 +105,7 @@ parametrizado via Psycopg; não foi adicionada dependência externa de parser.
 **Homologação:** testes unitários locais aprovados, incluindo cenários negativos.
 A validação real do passo 1167 com autorização manual já foi relatada pelo
 usuário, mas **este modo automático não foi ainda executado contra o PostgreSQL 15.20**.
-Esta variante não altera a série oficial 0.5.1 no branch `main` até homologação.
+**Nota histórica:** esta política surgiu como variante experimental de 0.5.1 e foi integrada à versão 0.5.2 publicada na branch `main`.
 
 ## Windows — distribuição compatível 0.5.1
 
@@ -119,7 +119,7 @@ O mesmo núcleo agora funciona no Windows via `install-windows.cmd` e `pgddl.cmd
 .\pgddl.cmd status "C:\dados\atualizacao.ddl" -H 10.10.10.20 -p 15777 -d erp -U postgres
 ```
 
-No Windows, logs, backups e relatórios ficam em `%LOCALAPPDATA%\PGDDL\`, podendo ser alterados com `PGDDL_STATE_HOME`. O Windows deve usar conexão TCP e autenticação autorizada no servidor; o comportamento de socket Unix/peer do Linux não se aplica. Consulte [WINDOWS.md](WINDOWS.md) para instalação, pgpass.conf, caminhos, testes, segurança e compilação opcional do executável via GitHub Actions. **A integração PostgreSQL partindo de host Windows permanece pendente.** A versão 0.5.2 proposta para relatório automático/configuração não foi implementada aqui.
+No Windows, logs, backups e relatórios ficam em `%LOCALAPPDATA%\PGDDL\`, podendo ser alterados com `PGDDL_STATE_HOME`. O Windows deve usar conexão TCP e autenticação autorizada no servidor; o comportamento de socket Unix/peer do Linux não se aplica. Consulte [WINDOWS.md](WINDOWS.md) para instalação, pgpass.conf, caminhos, testes, segurança e compilação opcional do executável via GitHub Actions. **A integração PostgreSQL partindo de host Windows permanece pendente.** Relatório automático não foi implementado; a geração HTML permanece disponível sob demanda via `report`.
 
 ## Correção controlada 0.5.1-fix1 — view VARCHAR sem limite -> VARCHAR(N)
 

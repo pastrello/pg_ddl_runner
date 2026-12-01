@@ -1,8 +1,9 @@
-# PG DDL Runner 0.5.2 — candidata a versão principal
+# PG DDL Runner 0.5.2 — versão principal publicada
 
 ## Escopo consolidado
 
-Esta entrega reúne os recursos previamente homologados em laboratório nas variantes
+Esta versão foi publicada na branch `main` e reúne os recursos anteriormente
+homologados em laboratório nas variantes
 `0.5.1-fix1`, `union1`, `union2` e `index1`, com manutenção do formato de
 checkpoint e do SHA-256 do DDL original. O operador informou conclusão do arquivo
 Golf de **5.046 comandos** em PostgreSQL 15.20 usando as variantes de laboratório.
