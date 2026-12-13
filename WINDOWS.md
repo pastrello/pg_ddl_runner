@@ -5,8 +5,8 @@ O mesmo executor PostgreSQL da versão Linux agora dispõe de instalador e lanç
 **Para baixar e instalar o pacote atual**, comece pelo guia
 [INSTALACAO.md](INSTALACAO.md). Use `Code → Download ZIP` na
 [main do GitHub](https://github.com/pastrello/pg_ddl_runner), extraia numa
-pasta gravável e execute `.\\install-windows.cmd`. A versão instalada pode
-ser confirmada com `.\\pgddl.cmd --version`.
+pasta gravável e execute `.\${base}`. A versão instalada pode
+ser confirmada com `.\${base} --version`.
 
 **Atenção à política atual:** `CREATE`/`ADD COLUMN` de objeto existente
 bloqueia o `apply`, mesmo quando equivalente. A opção histórica
