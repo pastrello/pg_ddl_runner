@@ -4,6 +4,36 @@ Executor sequencial de DDL para PostgreSQL com checkpoint atômico por passo,
 hash do arquivo original e auditoria. Sem rollback global. Faça backup/snapshot
 e teste em clone antes de aplicar.
 
+
+## Download e instalação (Linux / Windows)
+
+**[Guia de download, instalação e atualização — INSTALACAO.md](INSTALACAO.md)**
+
+A `main` contém o código **0.5.3-rc8**. Você pode obter os arquivos via
+`git clone` ou pelo botão **Code → Download ZIP**; o ZIP da `main` não
+é um release imutável. Antes de executar, instale Python 3.10+ com `venv`/`pip`.
+
+**Linux:**
+```bash
+git clone https://github.com/pastrello/pg_ddl_runner.git
+cd pg_ddl_runner
+bash ./install.sh
+./pgddl --version
+```
+
+**Windows (após clonar ou extrair o ZIP na pasta desejada):**
+```powershell
+.\install-windows.cmd
+.\pgddl.cmd --version
+```
+
+Os instaladores usam o ambiente `.venv` local; não instalam serviço, não
+alteram configurações globais do PostgreSQL e não exigem root/admin para
+instalação em pasta gravável pelo usuário. Consulte o
+[guia de instalação](INSTALACAO.md) para pré-requisitos, atualização segura
+e primeiros comandos de `plan`/`dry-run` (sem aplicar DDL).
+
+
 ## Novidade rc6 — reconstrução automática de views (padrão)
 
 No `apply`, `--dependency-policy rebuild-views` passa a ser **o padrão**, sem
@@ -199,7 +229,7 @@ A validação real do passo 1167 com autorização manual já foi relatada pelo
 usuário, mas **este modo automático não foi ainda executado contra o PostgreSQL 15.20**.
 **Nota histórica:** esta política surgiu como variante experimental de 0.5.1 e foi integrada à versão 0.5.2 publicada na branch `main`.
 
-## Windows — distribuição compatível 0.5.1
+## Windows — instalação da versão atual (0.5.3-rc8)
 
 O mesmo núcleo agora funciona no Windows via `install-windows.cmd` e `pgddl.cmd`, usando Python 3.10+ x64 e psycopg[binary]. O instalador cria `.venv` local. Mantém o manifesto, os checkpoints, a ordem original e a proteção de views; apenas os caminhos, nomes de arquivos e operações de sincronização de diretório dependentes de Unix foram adaptados.
 
@@ -285,20 +315,22 @@ PGPORT=15777 .venv/bin/python integration_lab.py --dbname pgddl_test --disposabl
 
 ## Instalação (Linux)
 
-Python 3.10 ou superior (preferência 3.12), com venv/pip e acesso a um repositório de pacotes para instalar psycopg 3. Em Rocky Linux 8/9 use um Python compatível instalado lado a lado, sem substituir o Python do sistema. O instalador não modifica serviços, não cria banco e não exige root.
+Use a versão da `main`: consulte **[INSTALACAO.md](INSTALACAO.md)**
+para download por Git ou ZIP, pré-requisitos do Python 3.10+, instalação
+e atualização segura, sem substituir o Python do sistema.
 
 ```bash
-tar xzf pg-ddl-runner-0.5.1.tar.gz
-cd pg-ddl-runner-0.5.1
-./install.sh
+git clone https://github.com/pastrello/pg_ddl_runner.git
+cd pg_ddl_runner
+bash ./install.sh
 ./pgddl --version
 ```
 
-Para apenas inspecionar o arquivo sem instalar dependências ou conectar ao banco:
+Para inspecionar um DDL sem conectar ao banco:
 
 ```bash
-python3.12 pgddl.py plan /caminho/comandos-erp-508-parana.ddl
-python3.12 pgddl.py plan /caminho/comandos-erp-508-parana.ddl --full
+./pgddl plan /caminho/atualizacao.ddl
+./pgddl plan /caminho/atualizacao.ddl --full
 ```
 
 ## Procedimento recomendado
