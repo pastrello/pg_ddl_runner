@@ -59,7 +59,7 @@ with psycopg.connect(dbname=a.dbname,autocommit=True) as conn, tempfile.Temporar
         return conn.execute("SELECT format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid='t'::regclass AND attname='c'").fetchone()[0]
     run('dry-run',expected=4)
     run('dependencies','--step','2','--backup-dir',str(backups))
-    run('apply','--yes','--backup-dir',str(backups),expected=2)
+    run('apply','--yes','--dependency-policy','stop','--backup-dir',str(backups),expected=2)
     assert n()==1 and typ()=='character varying(20)'
     run('apply','--yes','--dependency-policy','rebuild-views','--backup-dir',str(backups))
     assert n()==2 and typ()=='character varying(40)'
@@ -70,6 +70,14 @@ with psycopg.connect(dbname=a.dbname,autocommit=True) as conn, tempfile.Temporar
     assert conn.execute("SELECT EXISTS(SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) x WHERE c.oid='v2'::regclass AND x.grantee=0 AND x.privilege_type='SELECT'), EXISTS(SELECT 1 FROM pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) x WHERE a.attrelid='v2'::regclass AND a.attname='c' AND x.grantee=0 AND x.privilege_type='UPDATE')").fetchone()==(True,True)
     paths=list(backups.glob('*/restore-views.sql')); assert len(paths)==3
     run('apply','--yes','--dependency-policy','rebuild-views'); assert n()==2
+    # Unpopulated materialized views may be safely rebuilt WITH NO DATA.
+    conn.execute('CREATE TABLE t_empty_mv(c varchar(20))')
+    conn.execute('CREATE MATERIALIZED VIEW mv_empty AS SELECT c FROM t_empty_mv WITH NO DATA')
+    f=Path(temp)/'unpopulated_matview.ddl'
+    f.write_text('ALTER TABLE t_empty_mv ALTER COLUMN c TYPE varchar(40);\n')
+    run('apply','--yes','--backup-dir',str(backups))
+    assert conn.execute("SELECT NOT relispopulated FROM pg_class WHERE oid='mv_empty'::regclass").fetchone()[0]
+    assert conn.execute("SELECT format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid='t_empty_mv'::regclass AND attname='c'").fetchone()[0]=='character varying(40)'
     # Materialized view transitively depending on the target. No DROP, no checkpoint.
     conn.execute('CREATE MATERIALIZED VIEW mv AS SELECT c FROM v2')
     conn.execute('CREATE INDEX mv_idx ON mv(c)')

@@ -31,11 +31,11 @@ def collect(conn, key, m, n):
 
 def summarize(data):
     a=data['applied']; e=data['errors']
-    modes={x['step']: ('verified_existing_index' if x['mode']=='acknowledged' and x['detail'].get('automatic_verified_index') else 'renamed_index' if x['mode']=='executed' and x['detail'].get('automatic_renamed_index') else x['mode']) for x in a}
+    modes={x['step']: ('verified_existing_table' if x['mode']=='acknowledged' and x['detail'].get('automatic_verified_table') else 'verified_existing_column' if x['mode']=='acknowledged' and x['detail'].get('automatic_verified_column') else 'verified_existing_index' if x['mode']=='acknowledged' and x['detail'].get('automatic_verified_index') else 'renamed_index' if x['mode']=='executed' and x['detail'].get('automatic_renamed_index') else x['mode']) for x in a}
     for error in e:
         mode=modes.get(error['step'])
         error['status']={'executed':'RESOLVIDA','acknowledged':'RECONHECIDA MANUALMENTE',
-                         'verified_existing_index':'RESOLVIDA POR ÍNDICE EQUIVALENTE', 'renamed_index':'RESOLVIDA POR ÍNDICE RENOMEADO'}.get(mode,'PENDENTE')
+                         'verified_existing_table':'RESOLVIDA POR TABELA EQUIVALENTE', 'verified_existing_column':'RESOLVIDA POR COLUNA EQUIVALENTE', 'verified_existing_index':'RESOLVIDA POR ÍNDICE EQUIVALENTE', 'renamed_index':'RESOLVIDA POR ÍNDICE RENOMEADO'}.get(mode,'PENDENTE')
     counts=collections.Counter(modes.values())
     ec=collections.Counter(x['status'] for x in e)
     kinds={}
@@ -44,22 +44,26 @@ def summarize(data):
         k=kinds.setdefault(x['kind'],{'count':0,'ms':0}); k['count']+=1; k['ms']+=x['ms']
     pending=data['total']-len(a)
     verified=counts['verified_existing_index']
+    verified_tables=counts['verified_existing_table']
+    verified_cols=counts['verified_existing_column']
     manual=counts['acknowledged']
     renamed=counts['renamed_index']
     if not data['registered']: status='NÃO REGISTRADA'
     elif pending: status='PENDENTE'
-    elif manual or renamed or verified:
+    elif manual or renamed or verified or verified_cols or verified_tables:
         label=[]
         if manual: label.append('RECONHECIMENTOS MANUAIS')
+        if verified_tables: label.append('TABELAS EQUIVALENTES')
+        if verified_cols: label.append('COLUNAS EQUIVALENTES')
         if verified: label.append('ÍNDICES EQUIVALENTES')
         if renamed: label.append('ÍNDICES COM NOMES ALTERNATIVOS')
         status='CONCLUÍDA COM '+', '.join(label)
     else: status='CONCLUÍDA COM SUCESSO'
-    resolved=ec['RESOLVIDA']+ec['RESOLVIDA POR ÍNDICE EQUIVALENTE']+ec['RESOLVIDA POR ÍNDICE RENOMEADO']
+    resolved=ec['RESOLVIDA']+ec['RESOLVIDA POR TABELA EQUIVALENTE']+ec['RESOLVIDA POR COLUNA EQUIVALENTE']+ec['RESOLVIDA POR ÍNDICE EQUIVALENTE']+ec['RESOLVIDA POR ÍNDICE RENOMEADO']
     return dict(status=status,executed=counts['executed']+renamed,acknowledged=manual,
-        verified_existing_index=verified,renamed_index=renamed,pending=pending,
+        verified_existing_table=verified_tables,verified_existing_column=verified_cols,verified_existing_index=verified,renamed_index=renamed,pending=pending,
         unresolved=ec['PENDENTE'],resolved=resolved,manual=ec['RECONHECIDA MANUALMENTE'],
-        recovered=len({x['step'] for x in e if x['status'] in ('RESOLVIDA','RESOLVIDA POR ÍNDICE EQUIVALENTE','RESOLVIDA POR ÍNDICE RENOMEADO')}),kinds=kinds,
+        recovered=len({x['step'] for x in e if x['status'] in ('RESOLVIDA','RESOLVIDA POR TABELA EQUIVALENTE','RESOLVIDA POR COLUNA EQUIVALENTE','RESOLVIDA POR ÍNDICE EQUIVALENTE','RESOLVIDA POR ÍNDICE RENOMEADO')}),kinds=kinds,
         elapsed_ms=sum(k['ms'] for k in kinds.values()),
         retries=sum(max(0,x['detail'].get('lock_attempts',1)-1) for x in a if x['mode']=='executed'),
         views=sum(x['detail'].get('rebuilt_views',0) for x in a if x['mode']=='executed'))
@@ -68,8 +72,8 @@ def summarize(data):
 def status_log(log,data,summary,m,history=False):
     s=summary; log.info('STATUS: %s',s['status'])
     n=len(data['applied']); log.info('Confirmados: %d/%d (%.1f%%)',n,data['total'],100*n/data['total'])
-    log.info('Executados: %d | Ack manual: %d | Índices existentes equivalentes: %d | Índices com nomes alternativos: %d | Pendentes: %d',
-             s['executed'],s['acknowledged'],s['verified_existing_index'],s['renamed_index'],s['pending'])
+    log.info('Executados: %d | Ack manual: %d | Tabelas existentes equivalentes: %d | Colunas existentes equivalentes: %d | Índices existentes equivalentes: %d | Índices com nomes alternativos: %d | Pendentes: %d',
+             s['executed'],s['acknowledged'],s['verified_existing_table'],s['verified_existing_column'],s['verified_existing_index'],s['renamed_index'],s['pending'])
     log.info('Falhas pendentes: %d | Falhas resolvidas: %d | Falhas reconhecidas manualmente: %d | Comandos recuperados: %d',s['unresolved'],s['resolved'],s['manual'],s['recovered'])
     if n<data['total']:
         step=m.steps[n]; log.info('Próximo: [%d] linha %d %s',step.number,step.line,' '.join(step.sql.split())[:180])
@@ -77,6 +81,9 @@ def status_log(log,data,summary,m,history=False):
     for error in rows:
         fn=log.warning if error['status']=='PENDENTE' else log.info
         fn('%s [%d] %s %s %s',error['status'],error['step'],error['state'] or '-',error['stamp'],error['message'])
+    if s['verified_existing_column']:
+        verified=[f"[{x['step']}] {x['detail'].get('evidence',{}).get('table','?')}.{x['detail'].get('evidence',{}).get('column','?')}" for x in data['applied'] if x['detail'].get('automatic_verified_column')]
+        log.warning('COLUNAS EXISTENTES EQUIVALENTES (não alteradas): %s',', '.join(verified))
     if s['verified_existing_index']:
         verified=[f"[{x['step']}] {x['detail'].get('evidence',{}).get('index','?')}" for x in data['applied'] if x['detail'].get('automatic_verified_index')]
         log.warning('ÍNDICES EXISTENTES EQUIVALENTES (não recriados): %s',', '.join(verified))
@@ -151,17 +158,19 @@ def render(data,s,identity,validation=None):
     e=lambda v: html.escape(str(v if v is not None else '—'))
     def table(headers,rows):
         return '<table><thead><tr>'+''.join('<th>'+e(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join('<td>'+e(v)+'</td>' for v in row)+'</tr>' for row in rows)+'</tbody></table>'
-    sections=[f'<h1>PG DDL Runner 0.5.2 — relatório</h1><h2>{e(s["status"])}</h2>',table(('Identificação','Valor'),identity.items()),
-      table(('Indicador','Valor'),[(label,s[k]) for label,k in [('Executados','executed'),('Reconhecidos manualmente','acknowledged'),('Índices equivalentes verificados','verified_existing_index'),('Índices com nomes alternativos','renamed_index'),('Pendentes','pending'),('Falhas pendentes','unresolved'),('Falhas resolvidas','resolved'),('Falhas reconhecidas manualmente','manual'),('Passos recuperados','recovered'),('Tempo acumulado (ms)','elapsed_ms'),('Retries confirmados','retries'),('Reconstruções de views (contagem)','views')]]),
+    sections=[f'<h1>PG DDL Runner 0.5.3-rc3 — relatório</h1><h2>{e(s["status"])}</h2>',table(('Identificação','Valor'),identity.items()),
+      table(('Indicador','Valor'),[(label,s[k]) for label,k in [('Executados','executed'),('Reconhecidos manualmente','acknowledged'),('Tabelas equivalentes verificadas','verified_existing_table'),('Colunas equivalentes verificadas','verified_existing_column'),('Índices equivalentes verificados','verified_existing_index'),('Índices com nomes alternativos','renamed_index'),('Pendentes','pending'),('Falhas pendentes','unresolved'),('Falhas resolvidas','resolved'),('Falhas reconhecidas manualmente','manual'),('Passos recuperados','recovered'),('Tempo acumulado (ms)','elapsed_ms'),('Retries confirmados','retries'),('Reconstruções de views (contagem)','views')]]),
       '<p>Tempos registrados por comando incluem espera/retry e excluem o COMMIT final, pausas e tentativas definitivamente malsucedidas. Não representam duração total de parede. Retries contabilizados somente em comandos confirmados; bloqueadores e amostras históricas estão nos logs locais, não no catálogo.</p>',
       '<h2>Tempo por família</h2>',table(('Tipo','Executados','Tempo (s)'),[(k,v['count'],f"{v['ms']/1000:.3f}") for k,v in sorted(s['kinds'].items(),key=lambda x:-x[1]['ms'])]),
       '<h2>30 comandos mais demorados</h2>',table(('Passo','Linha','Tipo','Tempo (s)','SQL'),[(a['step'],a['line'],a['kind'],f"{a['ms']/1000:.3f}",a['sql']) for a in sorted((a for a in data['applied'] if a['mode']=='executed'),key=lambda x:-x['ms'])[:30]]),
       '<h2>Configurações de manutenção registradas</h2>',table(('Configurações da sessão','Passos confirmados'),collections.Counter('; '.join(f'{k}={v}' for k,v in sorted(a['detail'].get('maintenance_settings',{}).items())) or 'Não registrado nas versões anteriores' for a in data['applied'] if a['mode']=='executed').items()),
       '<h2>Reconstruções de views confirmadas</h2>',table(('Passo','Quantidade','Backup','Nomes (se registrados)'),[(a['step'],a['detail']['rebuilt_views'],a['detail'].get('view_backup'),', '.join(a['detail'].get('view_names',[])) or 'Consulte JSON do backup original') for a in data['applied'] if a['detail'].get('rebuilt_views')]),
       '<h2>Ocorrências (histórico completo)</h2>',table(('Passo','Estado','SQLSTATE','Data','Mensagem'),[(x['step'],x['status'],x['state'],x['stamp'],x['message']) for x in data['errors']]),
+      '<h2>Tabelas existentes equivalentes — reconhecidas automaticamente</h2>',table(('Passo','Tabela','Colunas','Data'),[(a['step'],a['detail'].get('evidence',{}).get('table'),len(a['detail'].get('evidence',{}).get('expected_columns',[])),a['stamp']) for a in data['applied'] if a['detail'].get('automatic_verified_table')]),
+      '<h2>Colunas existentes equivalentes — reconhecidas automaticamente</h2>',table(('Passo','Coluna','Tipo solicitado','Tipo existente','Data'),[(a['step'],a['detail'].get('evidence',{}).get('table','')+'.'+a['detail'].get('evidence',{}).get('column',''),a['detail'].get('evidence',{}).get('requested_type'),a['detail'].get('evidence',{}).get('existing_type'),a['stamp']) for a in data['applied'] if a['detail'].get('automatic_verified_column')]),
       '<h2>Índices existentes equivalentes — reconhecidos automaticamente</h2>',table(('Passo','Índice','SQL encontrado','Data'),[(a['step'],a['detail'].get('evidence',{}).get('index'),a['detail'].get('evidence',{}).get('existing_sql'),a['stamp']) for a in data['applied'] if a['detail'].get('automatic_verified_index')]),
       '<h2>Índices criados com nome alternativo — preservado o nome original em outra tabela</h2>',table(('Passo','Nome solicitado','Nome criado','Objeto que já usava o nome','SQL efetivo','Data'),[(a['step'],a['detail'].get('name_collision',{}).get('index'),a['detail'].get('index_name_override'),a['detail'].get('name_collision',{}).get('existing_table'),a['detail'].get('effective_sql'),a['stamp']) for a in data['applied'] if a['detail'].get('automatic_renamed_index')]),
-      '<h2>Reconhecimentos manuais</h2>',table(('Passo','Motivo','Data'),[(a['step'],a['detail'].get('reason'),a['stamp']) for a in data['applied'] if a['mode']=='acknowledged' and not a['detail'].get('automatic_verified_index')]),
+      '<h2>Reconhecimentos manuais</h2>',table(('Passo','Motivo','Data'),[(a['step'],a['detail'].get('reason'),a['stamp']) for a in data['applied'] if a['mode']=='acknowledged' and not a['detail'].get('automatic_verified_index') and not a['detail'].get('automatic_verified_column') and not a['detail'].get('automatic_verified_table')]),
       '<h2>Retries confirmados</h2>',table(('Passo','Tentativas','SQL'),[(a['step'],a['detail']['lock_attempts'],a['sql']) for a in data['applied'] if a['detail'].get('lock_attempts',1)>1]),
       '<h2>Histórico de migrações do schema</h2>',table(('Migração','Total','Confirmados','Data inicial','SHA-256','Ack'),data['migrations'])]
     if validation is not None:

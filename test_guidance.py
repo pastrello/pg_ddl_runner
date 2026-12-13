@@ -25,8 +25,8 @@ class GuidanceTests(unittest.TestCase):
             {'existing_sql':'CREATE INDEX ix ON public.b USING btree(x)', 'existing_table':'public.b',
              'other_table_name_conflict':True})
         cause,action=guidance.index_conflict_guidance(verdict,False)
-        self.assertIn('public.b',cause);self.assertIn('rename-verified',action)
+        self.assertIn('public.b',cause);self.assertIn('Não renomeie',action)
         _,action=guidance.index_conflict_guidance(verdict,True)
-        self.assertIn('não remova',action.lower())
+        self.assertIn('nem remova',action.lower())
 
 if __name__=='__main__': unittest.main()

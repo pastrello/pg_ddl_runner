@@ -151,6 +151,84 @@ class ViewDependencyTests(unittest.TestCase):
             self.assertEqual(json.loads((a/'views.json').read_text())['views'][0]['kind'],'m')
             if os.name != 'nt': self.assertEqual((a/'views.json').stat().st_mode&0o777,0o600)
 
+    def test_unpopulated_materialized_view_rebuild_transactionally(self):
+        conn=Mock()
+        conn.execute.return_value.fetchone.side_effect=[('public',),(True,),(77,)]
+        node=dict(oid=42,schema='public',name='cache_vazia',owner='postgres',kind='m',populated=False)
+        captured=dict(node,issues=[],columns=[],acl=[],options=[],comment=None,
+                      definition='SELECT c FROM public.t',indexes=[],
+                      materialized_storage=('p',0,'heap'))
+        args=types.SimpleNamespace(lock_timeout=3,_hierarchy=False,
+                                   _rediscover=Mock(return_value=([node],[])),
+                                   view_interface_policy='strict',allow_view_varchar_bound=[])
+        step=types.SimpleNamespace(number=20,sql='ALTER TABLE public.t ALTER COLUMN c TYPE varchar(40)')
+        class SqlText(str):
+            def format(self,*values): return SqlText(super().format(*values))
+            def as_string(self, conn): return str(self)
+        fake_sql=types.SimpleNamespace(SQL=SqlText)
+        commands=[SqlText('CREATE MATERIALIZED VIEW public.cache_vazia AS SELECT c FROM public.t WITH NO DATA')]
+        with patch.dict(sys.modules,{'psycopg':types.SimpleNamespace(sql=fake_sql)}), \
+             patch.object(viewdeps,'snapshot',side_effect=[captured,captured,captured]), \
+             patch.object(viewdeps,'qname',return_value='public.cache_vazia'), \
+             patch.object(viewdeps,'statements',return_value=commands), \
+             patch.object(viewdeps,'report'), \
+             patch.object(viewdeps,'write_backup',return_value='/backup'):
+            with self.assertLogs('pgddl',level='WARNING') as logs:
+                self.assertEqual(viewdeps.process(conn,[node],[],args,step,None,rebuild=True),'/backup')
+        calls=[call.args[0] for call in conn.execute.call_args_list]
+        self.assertIn('DROP MATERIALIZED VIEW public.cache_vazia RESTRICT',calls)
+        self.assertIn('CREATE MATERIALIZED VIEW public.cache_vazia AS SELECT c FROM public.t WITH NO DATA',calls)
+        self.assertLess(calls.index('DROP MATERIALIZED VIEW public.cache_vazia RESTRICT'), calls.index(step.sql))
+        self.assertLess(calls.index(step.sql), calls.index('CREATE MATERIALIZED VIEW public.cache_vazia AS SELECT c FROM public.t WITH NO DATA'))
+        self.assertTrue(any('AGUARDE: recriando VIEW MATERIALIZADA' in msg for msg in logs.output))
+
+    def test_snapshot_materialized_catalog_metadata(self):
+        def fetch(kind='m',populated=False,index_rows=(),options=None,storage=('p',0,'heap')):
+            conn=Mock()
+            cursors=[]
+            for row,rows in [
+                ((' SELECT c FROM public.t',options,None,'postgres',kind,populated,
+                  False,False,False,False,False),None),
+                (None,[(1,'c',1043,24,100,'character varying(20)',None,False)]),
+                (None,list(index_rows)),
+                (storage,None),
+            ]:
+                cur=Mock(); cur.fetchone.return_value=row; cur.fetchall.return_value=rows
+                cursors.append(cur)
+            conn.execute.side_effect=cursors
+            node=dict(oid=22,schema='public',name='mv',owner='postgres',kind=kind,populated=populated)
+            with patch.object(viewdeps,'acl',return_value=[]):
+                return viewdeps.snapshot(conn,node)
+        plain=fetch()
+        self.assertEqual(plain['issues'],[])
+        self.assertEqual(plain['materialized_storage'],('p',0,'heap'))
+        self.assertFalse(plain['populated'])
+        self.assertTrue(any('populada' in reason for reason in fetch(populated=True)['issues']))
+        self.assertTrue(any('índices' in reason for reason in fetch(index_rows=[('CREATE INDEX x',)])['issues']))
+        self.assertTrue(any('tablespace' in reason for reason in fetch(storage=('p',123,'heap'))['issues']))
+        self.assertTrue(any('opções' in reason for reason in fetch(options=['fillfactor=90'])['issues']))
+
+    def test_populated_materialized_view_blocks_before_drop(self):
+        conn=Mock(); conn.execute.return_value.fetchone.return_value=('public',)
+        node=dict(oid=42,schema='public',name='cache_populada',owner='postgres',kind='m',populated=True)
+        captured=dict(node,issues=['MATERIALIZED VIEW populada'],columns=[],acl=[],options=[],
+                      comment=None,definition='SELECT c FROM t',indexes=[],materialized_storage=('p',0,'heap'))
+        args=types.SimpleNamespace(lock_timeout=3,_hierarchy=False)
+        step=types.SimpleNamespace(number=20,sql='ALTER TABLE public.t ALTER COLUMN c TYPE varchar(40)')
+        with patch.dict(sys.modules,{'psycopg':types.SimpleNamespace(sql=Mock())}), \
+             patch.object(viewdeps,'snapshot',return_value=captured), \
+             patch.object(viewdeps,'report'), \
+             patch.object(viewdeps,'write_backup',return_value='/backup'):
+            with self.assertRaisesRegex(viewdeps.DependencyError,'MATERIALIZED VIEW populada'):
+                viewdeps.process(conn,[node],[],args,step,None,rebuild=True)
+        self.assertFalse(any('DROP' in str(c.args[0]) for c in conn.execute.call_args_list))
+
+    def test_materialized_population_and_storage_changes_are_fatal(self):
+        base=dict(kind='m',issues=[],columns=[],acl=[],options=[],comment=None,
+                  definition='SELECT 1',populated=False,indexes=[],materialized_storage=('p',0,'heap'))
+        self.assertTrue(any('população' in d for d in viewdeps.validation_differences(base,dict(base,populated=True))))
+        self.assertTrue(any('armazenamento' in d for d in viewdeps.validation_differences(base,dict(base,materialized_storage=('p',99,'heap')))))
+
     def test_rebuild_no_recursive_lock_and_backup_before_drop(self):
         conn=Mock()
         conn.execute.return_value.fetchone.side_effect=[('public',),(True,),(42,)]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PG DDL Runner 0.5.2 — executor sequencial de DDL PostgreSQL."""
+"""PG DDL Runner 0.5.3-rc8 — executor sequencial de DDL PostgreSQL."""
 import argparse
 import collections
 import dataclasses
@@ -17,9 +17,14 @@ import viewdeps
 import audit
 import platform_paths
 import index_verify
+import column_verify
+import table_verify
 import guidance
+import preflight_existing
+import creation_guard
+import dryrun_issues
 
-VERSION = '0.5.2'
+VERSION = '0.5.3-rc8'
 HISTORY = '_pgddl_runner'
 LOCK_KEY = 726340125503884297  # global por banco, entre instâncias deste runner
 LOG = logging.getLogger('pgddl')
@@ -31,6 +36,23 @@ class IndexVerificationError(RunnerError):
     def __init__(self, message, verdict=None):
         super().__init__(message)
         self.verdict=verdict
+
+class TableVerificationError(RunnerError):
+    def __init__(self, message, verdict=None):
+        super().__init__(message)
+        self.verdict=verdict
+
+class ColumnVerificationError(RunnerError):
+    def __init__(self, message, verdict=None):
+        super().__init__(message)
+        self.verdict=verdict
+
+class CreationConflictError(RunnerError):
+    def __init__(self, collision):
+        self.collision = collision
+        super().__init__(f'{collision.kind}: {collision.object_name} já existe '
+                         f'({collision.detail}). CREATE/ADD nunca é ignorado automaticamente; '
+                         'passo não confirmado.')
 
 @dataclasses.dataclass(frozen=True)
 class Step:
@@ -55,7 +77,9 @@ RULES = [
     ('CREATE INDEX', r'CREATE\s+INDEX\s+'),
     ('CREATE TABLE', r'CREATE\s+TABLE\s+'),
     ('CREATE SEQUENCE', r'CREATE\s+SEQUENCE\s+'),
+    ('CREATE VIEW', r'CREATE\s+VIEW\s+'),
     ('ALTER SEQUENCE RESTART', r'ALTER\s+SEQUENCE\s+(?:IF\s+EXISTS\s+)?[\w.\"]+\s+RESTART(?:\s+WITH)?\s+[+-]?\d+\s*$'),
+    ('ANALYZE', r'ANALY[ZS]E\s+'),
 ]
 
 
@@ -117,7 +141,15 @@ def classify(sql, line):
         raise RunnerError(f'Linha {line}: schema de controle reservado.')
     for kind, pattern in RULES:
         if re.match(pattern, sql, re.I):
+            # ANALYSE e ANALYZE são sinônimos no PostgreSQL. Suportamos
+            # apenas uma tabela por comando, sem opções/colunas, de forma explícita.
+            if kind == 'ANALYZE' and not re.fullmatch(rf'ANALY[ZS]E\s+{REL}\s*', sql, re.I):
+                break
             # Evita CREATE TABLE AS / SELECT e comandos ALTER TABLE compostos.
+            if kind == 'CREATE VIEW' and not re.fullmatch(
+                rf'CREATE\s+VIEW\s+{REL}\s+AS\s+SELECT\s+\*\s+FROM\s+{REL}'
+                rf'(?:\s+UNION\s+ALL\s+SELECT\s+\*\s+FROM\s+{REL})+', sql, re.I|re.S):
+                break
             if kind == 'CREATE TABLE' and not re.match(r'(?is)^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\w.\"]+\s*\(', sql):
                 break
             if kind.startswith('ALTER TABLE'):
@@ -132,7 +164,7 @@ def classify(sql, line):
             if re.search(r'\bIF\s+(?:NOT\s+)?EXISTS\b', masked, re.I):
                 raise RunnerError(f'Linha {line}: IF [NOT] EXISTS exige revisão; não permitido na versão 0.4.')
             return kind
-    raise RunnerError(f'Linha {line}: comando fora do escopo 0.4: {sql[:150]}')
+    raise RunnerError(f'Linha {line}: comando fora do escopo do parser: {sql[:150]}')
 
 
 def load_manifest(path, encoding='auto'):
@@ -229,6 +261,8 @@ ALL_MODES = frozenset(('AccessShareLock','RowShareLock','RowExclusiveLock',
     'ShareUpdateExclusiveLock','ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock'))
 SHARE_CONFLICTS = frozenset(('RowExclusiveLock','ShareUpdateExclusiveLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock'))
 CONFLICTS = {'ACCESS EXCLUSIVE': ALL_MODES, 'SHARE': SHARE_CONFLICTS,
+    'SHARE UPDATE EXCLUSIVE': frozenset(('ShareUpdateExclusiveLock','ShareLock',
+        'ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')),
              'SHARE ROW EXCLUSIVE': SHARE_CONFLICTS | {'ShareLock'}}
 
 @dataclasses.dataclass(frozen=True)
@@ -246,11 +280,14 @@ def target(s):
     elif s.kind in ('CREATE INDEX','CREATE UNIQUE INDEX'):
         pattern = rf'^CREATE\s+(?:UNIQUE\s+)?INDEX\s+{IDENT}\s+ON\s+(?P<only>ONLY\s+)?(?P<name>{REL})(?=\s|\()'
         mode = 'SHARE'
+    elif s.kind == 'ANALYZE':
+        pattern = rf'^ANALY[ZS]E\s+(?P<name>{REL})\s*$'
+        mode = 'SHARE UPDATE EXCLUSIVE'
     elif s.kind == 'ALTER SEQUENCE RESTART':
         pattern = rf'^ALTER\s+SEQUENCE\s+(?P<name>{REL})(?=\s|$)'
         mode = 'SHARE ROW EXCLUSIVE'
-    elif s.kind in ('CREATE TABLE','CREATE SEQUENCE'):
-        pattern = rf'^CREATE\s+(?:TABLE|SEQUENCE)\s+(?P<name>{REL})(?=\s|\(|$)'
+    elif s.kind in ('CREATE TABLE','CREATE SEQUENCE','CREATE VIEW'):
+        pattern = rf'^CREATE\s+(?:TABLE|SEQUENCE|VIEW)\s+(?P<name>{REL})(?=\s|\(|$)'
         mode = ''
     else:
         raise RunnerError(f'Linha {s.line}: alvo não suportado.')
@@ -441,8 +478,19 @@ def dry_run(conn, args, m, key, role):
     structure, planned_cols, planned_indexes, finding_counts = {}, {}, {}, collections.Counter()
     structural = not getattr(args,"locks_only",False)
     structural_alerts = 0
+    preflight_counts = collections.Counter()
+    issues = dryrun_issues.Collector()
+    preflight_first_block = None
+    preflight_notices = 0
+    suppressed = 0
+    structural_notices = 0
+    structural_suppressed = 0
     pending = m.steps[n:]
     if args.max_steps: pending = pending[:args.max_steps]
+    LOG.info('PREFLIGHT: %d passos pendentes analisáveis; detecta colisões CREATE/ADD no catálogo, '
+             'inclusive sem histórico após restauração. NÃO simula DDL futuro.', len(pending))
+    if n == len(m.steps):
+        LOG.info('MIGRAÇÃO JÁ CONCLUÍDA: todos os %d checkpoints estão registrados; nenhum passo pendente.',len(m.steps))
     for s in pending:
         t = target(s)
         name = canonical_name(t.name,args.schema)
@@ -452,6 +500,9 @@ def dry_run(conn, args, m, key, role):
             cache[cachekey] = (info,lock_snapshot(conn,t,info))
         info,rows = cache[cachekey]
         if t.creates:
+            if name in planned:
+                issues.add(s,'CREATE_REPETIDO_NO_ARQUIVO','.'.join(name),
+                           'alvo já foi criado em passo anterior do mesmo DDL; provável conflito se o anterior executar')
             state = 'EXISTENTE' if info or name in planned else 'CRIACAO_PREVISTA'
             planned.add(name)
         elif info is None:
@@ -463,28 +514,96 @@ def dry_run(conn, args, m, key, role):
         else:
             state = 'SEM_CONFLITO_VISIVEL'
         counts[state] += 1
-        if structural:
+        if state == 'ALVO_AUSENTE':
+            issues.add(s,'ALVO_AUSENTE','.'.join(name),
+                       'tabela/sequência alvo ausente no catálogo e não prevista em CREATE anterior')
+        elif state == 'TIPO_INESPERADO':
+            issues.add(s,'TIPO_INESPERADO','.'.join(name),
+                       'relkind existente incompatível com o comando')
+        elif state == 'LOCK_POTENCIAL':
+            issues.add(s,'LOCK_POTENCIAL','.'.join(name),
+                       'há lock(s) conflitantes na fotografia; podem desaparecer antes do apply')
+        if structural and s.kind != 'ANALYZE':
             if s.kind == 'ALTER TABLE ALTER COLUMN TYPE':
                 depnodes, _, _ = dependency_graph(conn,s)
                 if depnodes:
                     viewdeps.report(depnodes,s.number)
                     finding_counts['VIEW_DEPENDENTE'] += sum(x['kind']=='v' for x in depnodes)
                     finding_counts['MATERIALIZED_VIEW_DEPENDENTE'] += sum(x['kind']=='m' for x in depnodes)
+                    for node in depnodes:
+                        if node['kind']=='m' and node.get('populated'):
+                            issues.add(s,'MATERIALIZADA_POPULADA',node['schema']+'.'+node['name'],
+                                       'materialized view populada impede reconstrução automática; revisão necessária')
                     structural_alerts += 1
-            for code, detail, alert in structural_findings(s,conn,info,structure,planned_cols,planned_indexes,name,planned):
+            # Reuse the cached column snapshot from the original advisory pass.
+            # No write, no LOCK TABLE: these checks are observational only.
+            findings = structural_findings(s,conn,info,structure,planned_cols,planned_indexes,name,planned)
+            columns = (structure[info[0]][1] if info and info[0] in structure else None)
+            guard = preflight_existing.inspect(conn,s,args.schema,info,columns)
+            if guard is not None:
+                preflight_counts[guard.status] += 1
+                issues.add(s,'CREATE_ADD_EXISTENTE_'+guard.status,guard.object_name,
+                           guard.explanation, certain=guard.status in
+                           ('EQUIVALENTE','DIVERGENTE','REVISAO_MANUAL'))
+                if guard.blocking and preflight_first_block is None:
+                    preflight_first_block = (s.number,guard)
+                if args.verbose or preflight_notices < 40:
+                    LOG.warning(
+                        '[%04d/%04d] PREFLIGHT CREATE/ADD EXISTENTE %s | %s | %s | APPLY BLOQUEARÁ',
+                        s.number,len(m.steps),guard.status,guard.object_name,guard.explanation)
+                    preflight_notices += 1
+                else:
+                    suppressed += 1
+            for code, detail, alert in findings:
+                # These older warnings only compared basic catalog attributes.
+                # The new strict verifier above takes precedence for existing
+                # columns and index names, so avoid contradictory duplicate logs.
+                if guard is not None and code in ('COLUNA_EXISTENTE','NOME_INDICE_EXISTENTE'):
+                    continue
                 finding_counts[code] += 1
+                if code in ('COLUNA_REPETIDA_NO_ARQUIVO','NOME_INDICE_REPETIDO_NO_ARQUIVO',
+                            'COLUNA_ALVO_AUSENTE','COLUNA_INDICE_AUSENTE'):
+                    issues.add(s,code,'.'.join(name),detail)
                 structural_alerts += int(alert)
                 if alert or args.verbose or code in ('ALTER_TYPE_REVISAR','INDICE_UNICO_REVISAR','SEQUENCE_EXISTENTE_REVISAR','IMPACTO_ESTIMADO'):
-                    LOG.info('[%04d] %s %s | %s',s.number,code,t.name,detail)
+                    if args.verbose or structural_notices < 50:
+                        LOG.info('[%04d] %s %s | %s',s.number,code,t.name,detail)
+                        structural_notices += 1
+                    else:
+                        structural_suppressed += 1
 
         if args.verbose or state in ('EXISTENTE','ALVO_AUSENTE','TIPO_INESPERADO','LOCK_POTENCIAL'):
             LOG.info('[%04d/%04d] linha %d %s %s | %s',s.number,len(m.steps),s.line,state,t.mode or '-',preview(s))
         if rows and state=='LOCK_POTENCIAL' and cachekey not in reported:
             log_conflicts(rows); reported.add(cachekey)
     LOG.info('RESUMO DRY RUN: %d analisados | %s',len(pending),', '.join(f'{k}={v}' for k,v in sorted(counts.items())) or 'nenhum pendente')
-    if structural: LOG.info('RESUMO ESTRUTURAL: %s', ', '.join(f'{k}={v}' for k,v in sorted(finding_counts.items())) or 'nenhum alerta adicional')
-    LOG.info('Sem DDL, sem LOCK TABLE e sem escrita de histórico. Fotografia por alvo; não comprova sintaxe, permissões, dados, dependências completas ou disponibilidade futura. Comparação estrutural é indicativa.')
-    return 4 if structural_alerts or any(counts[k] for k in ('EXISTENTE','ALVO_AUSENTE','TIPO_INESPERADO','LOCK_POTENCIAL')) else 0
+    if structural:
+        LOG.info('RESUMO PREFLIGHT: %s', ', '.join(f'{k}={v}' for k,v in sorted(preflight_counts.items())) or 'nenhum objeto preexistente detectado para reconhecimento')
+        if suppressed:
+            LOG.warning('PREFLIGHT: %d resultado(s) adicionais omitidos para legibilidade; use --verbose para ver todos.',suppressed)
+        if structural_suppressed:
+            LOG.info('ANÁLISE ESTRUTURAL: %d aviso(s) adicionais omitidos; use --verbose.',structural_suppressed)
+        if preflight_first_block:
+            number,guard = preflight_first_block
+            LOG.warning('PRIMEIRO BLOQUEIO PROVÁVEL (CREATE/ADD): passo %d, %s, %s. Revise antes de aplicar; '
+                        'NÃO remova objetos, altere dados ou use ACK sem prova independente.',number,guard.status,guard.object_name)
+        if preflight_counts['EQUIVALENTE']:
+            LOG.warning('PREFLIGHT: %d objeto(s) com definição equivalente já existem. APPLY IRÁ PARAR '
+                        'nesses passos; equivalência não autoriza pular CREATE/ADD. Isso pode indicar '
+                        'DDL previamente aplicado, mas não comprova histórico.',
+                        preflight_counts['EQUIVALENTE'])
+        LOG.info('RESUMO ESTRUTURAL: %s', ', '.join(f'{k}={v}' for k,v in sorted(finding_counts.items())) or 'nenhum alerta adicional')
+    else:
+        LOG.warning('--locks-only: preflight de objetos existentes DESATIVADO por solicitação explícita.')
+    LOG.info('Somente leitura, sem DDL, sem LOCK TABLE, sem escrita de histórico. Fotografia consistente '
+             'do catálogo; não simula comandos anteriores nem garante locks futuros. '
+             'Comandos ALTER COLUMN TYPE continuam exigindo revisão de dados.')
+    if not getattr(args,'locks_only',False):
+        issues.render(LOG, verbose=args.verbose)
+    else:
+        LOG.warning('DRY RUN: RESUMO DE IMPEDIMENTOS INDISPONÍVEL com --locks-only; análise estrutural desativada.')
+    return 4 if (structural_alerts or preflight_counts or
+                 any(counts[k] for k in ('EXISTENTE','ALVO_AUSENTE','TIPO_INESPERADO','LOCK_POTENCIAL'))) else 0
 
 
 def acquire_table(conn, t):
@@ -543,8 +662,6 @@ def db_run(args, m):
     key = (args.schema, args.migration_id or m.path.name)
     stop_monitor = threading.Event()
     monitor = None
-    auto_verified = []
-    auto_renamed = []
     messages = []
     def notice(diag):
         entry = {'severity':diag.severity_nonlocalized or diag.severity or 'NOTICE', 'message':diag.message_primary or ''}
@@ -570,7 +687,9 @@ def db_run(args, m):
         if args.command in ('apply','ack') and not conn.execute('SELECT pg_try_advisory_lock(%s::bigint)', (LOCK_KEY,)).fetchone()[0]:
             raise RunnerError('Outro executor está ativo neste banco. Nenhum DDL executado.')
         if args.command == 'dry-run':
-            return dry_run(conn,args,m,key,role)
+            with conn.transaction():
+                conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+                return dry_run(conn,args,m,key,role)
         if args.command == 'dependencies':
             if not 1 <= args.step <= len(m.steps): raise RunnerError('Passo fora do arquivo.')
             s=m.steps[args.step-1]
@@ -655,44 +774,20 @@ def db_run(args, m):
                         # the same table lock normally required by CREATE INDEX. In wait
                         # mode use a bounded regular SHARE lock, not an unsafe unprotected
                         # read between verification and checkpoint.
-                        if (args.existing_index_policy == 'verify' and
-                                s.kind in ('CREATE INDEX','CREATE UNIQUE INDEX') and
-                                args.lock_policy == 'wait'):
-                            conn.execute(sql.SQL('LOCK TABLE {} IN SHARE MODE').format(
-                                sql.Identifier(*canonical_name(t.name,args.schema))))
-                        phase = 'index-verify'
-                        verified_index = None
-                        renamed_index = None
-                        effective_sql = s.sql
-                        name_collision = None
-                        if args.existing_index_policy == 'verify' and s.kind in ('CREATE INDEX','CREATE UNIQUE INDEX'):
-                            verdict = index_verify.inspect(conn,s.sql,args.schema)
-                            if verdict.state == 'mismatch':
-                                if (args.index_name_conflict_policy == 'rename-verified' and
-                                        (verdict.evidence or {}).get('other_table_name_conflict')):
-                                    # Only a regular index on ANOTHER table may trigger this
-                                    # explicit fallback; the existing index is never changed.
-                                    if not re.fullmatch(r'[a-z][a-z0-9_]*',index_verify.parse(s.sql)['index']):
-                                        raise IndexVerificationError('Nome do índice usa identificador não suportado para renomeação automática; revisão manual necessária.',verdict)
-                                    alternative = index_verify.alternative_name(s.sql,args.schema)
-                                    effective_sql = index_verify.replace_index_name(s.sql,alternative)
-                                    name_collision = verdict.evidence
-                                    alternative_check = index_verify.inspect(conn,effective_sql,args.schema)
-                                    if alternative_check.state == 'mismatch':
-                                        raise IndexVerificationError(
-                                            f'O nome alternativo {alternative} já existe, mas não é equivalente: '
-                                            f'{alternative_check.reason}; atual={alternative_check.evidence.get("existing_sql")}; checkpoint preservado.',
-                                            alternative_check)
-                                    if alternative_check.state == 'verified':
-                                        verified_index = alternative_check
-                                    elif alternative_check.state == 'absent':
-                                        renamed_index = alternative
-                                    else:
-                                        raise IndexVerificationError('Definição alternativa não pôde ser validada com segurança.',alternative_check)
-                                else:
-                                    raise IndexVerificationError(f'Índice com mesmo nome, mas NÃO equivalente: {verdict.reason}; atual={verdict.evidence.get("existing_sql")}; checkpoint preservado.',verdict)
-                            elif verdict.state == 'verified':
-                                verified_index = verdict
+                        if args.lock_policy == 'wait':
+                            if s.kind in ('CREATE INDEX','CREATE UNIQUE INDEX'):
+                                conn.execute(sql.SQL('LOCK TABLE {} IN SHARE MODE').format(
+                                    sql.Identifier(*canonical_name(t.name,args.schema))))
+                            elif s.kind == 'ALTER TABLE ADD COLUMN':
+                                conn.execute(sql.SQL('LOCK TABLE {} IN ACCESS EXCLUSIVE MODE').format(
+                                    sql.Identifier(*canonical_name(t.name,args.schema))))
+                        # Segurança padrão: criação só é válida se o alvo ainda não existir.
+                        # Qualquer colisão interrompe, inclusive estrutura equivalente.
+                        # A checagem é feita NA MESMA transação que o DDL/checkpoint.
+                        phase = 'creation-guard'
+                        collision = creation_guard.inspect(conn,s,args.schema,t)
+                        if collision is not None:
+                            raise CreationConflictError(collision)
                         phase = 'dependencies'
                         backup = None
                         if s.kind == 'ALTER TABLE ALTER COLUMN TYPE':
@@ -709,54 +804,34 @@ def db_run(args, m):
                                 backup=viewdeps.process(conn,nodes,edges,args,s,m,rebuild=args.dependency_policy=='rebuild-views')
                                 if args.dependency_policy!='rebuild-views':
                                     raise viewdeps.DependencyError(f'Dependências de view detectadas; backup={backup}. Revise e autorize --dependency-policy rebuild-views se aplicável.')
-                        if backup is None and verified_index is None:
+                        if backup is None:
                             phase = 'ddl'
-                            conn.execute(effective_sql, prepare=True)
-                            if renamed_index:
-                                # Verify after CREATE in the very same transaction.
-                                phase = 'index-postcheck'
-                                postcheck = index_verify.inspect(conn,effective_sql,args.schema)
-                                if postcheck.state != 'verified':
-                                    raise IndexVerificationError(
-                                        f'Índice alternativo não passou na verificação pós-criação: {postcheck.reason}; rollback obrigatório.',postcheck)
+                            conn.execute(s.sql, prepare=(s.kind != 'ANALYZE'))
                         ms = round((time.monotonic()-begin)*1000)
                         phase = 'checkpoint'
-                        if verified_index:
-                            detail={'automatic_verified_index':True,
-                                'verification':'EXISTING_ALTERNATE_INDEX_EQUIVALENT' if name_collision else 'EXISTING_INDEX_EQUIVALENT',
-                                'evidence':verified_index.evidence, 'original_sql':s.sql,
-                                'file_step_sha256':s.digest,'lock_attempts':attempt}
-                            if name_collision:
-                                detail.update(index_name_override=index_verify.parse(effective_sql)['index'],name_collision=name_collision)
-                            record(conn,key,s,'acknowledged',ms,detail)
-                        else:
-                            detail={'notices':list(messages),'lock_attempts':attempt,'maintenance_settings':maintenance_settings,
-                                **({'view_backup':backup,'rebuilt_views':len(nodes),'view_names':[n['schema']+'.'+n['name'] for n in nodes]} if backup else {})}
-                            if renamed_index:
-                                detail.update(automatic_renamed_index=True,verification='INDEX_NAME_COLLISION_OTHER_TABLE',
-                                    index_name_override=renamed_index, original_sql=s.sql,
-                                    effective_sql=effective_sql, name_collision=name_collision,
-                                    file_step_sha256=s.digest)
-                            record(conn,key,s,'executed',ms,detail)
+                        detail={'notices':list(messages),'lock_attempts':attempt,
+                                'maintenance_settings':maintenance_settings,
+                                **({'view_backup':backup,'rebuilt_views':len(nodes),
+                                    'view_names':[n['schema']+'.'+n['name'] for n in nodes]}
+                                   if backup else {})}
+                        record(conn,key,s,'executed',ms,detail)
                         phase = 'commit'
-                    if verified_index:
-                        auto_verified.append((s.number, verified_index.evidence['index']))
-                        LOG.warning('[%04d] ÍNDICE JÁ EXISTENTE EQUIVALENTE: %s | DDL não repetido; checkpoint confirmado com auditoria automática.',s.number,verified_index.evidence['index'])
-                    elif renamed_index:
-                        auto_renamed.append((s.number, renamed_index))
-                        LOG.warning('[%04d] ÍNDICE CRIADO COM NOME ALTERNATIVO: %s | nome pedido=%s | índice original preservado; checkpoint e SQL efetivo auditados.',
-                            s.number,renamed_index,index_verify.parse(s.sql)['index'])
                     break
-                except IndexVerificationError as e:
-                    LOG.error('[%04d] CONFLITO DE ÍNDICE: %s',s.number,e)
-                    cause,action=guidance.index_conflict_guidance(e.verdict or index_verify.Verdict('mismatch'),
-                        args.index_name_conflict_policy == 'rename-verified')
-                    LOG.error('[%04d] CAUSA: %s',s.number,cause)
-                    LOG.error('[%04d] COMO RESOLVER: %s',s.number,action)
-                    LOG.error('[%04d] RETOMADA: use status e depois apply com o arquivo DDL original; passo não confirmado.',s.number)
+                except CreationConflictError as e:
+                    item=e.collision
+                    LOG.error('[%04d] CRIAÇÃO BLOQUEADA: %s',s.number,e)
+                    LOG.error('[%04d] CAUSA: %s já existe; mesmo uma estrutura equivalente NÃO '
+                              'autoriza repetir ou ignorar CREATE/ADD COLUMN.',s.number,item.object_name)
+                    LOG.error('[%04d] COMO RESOLVER: revise o dry-run e a origem do banco. '
+                              'Não use DROP, IF NOT EXISTS nem altere dados para contornar. '
+                              'Se a exceção for legítima, somente um ACK manual com prova independente.',s.number)
+                    LOG.error('[%04d] RETOMADA: checkpoint preservado; use status, depois apply '
+                              'com o DDL original após resolver a causa.',s.number)
                     try:
                         with conn.transaction():
-                            conn.execute(f'INSERT INTO {HISTORY}.errors(target_schema,migration_id,step,sqlstate,message) VALUES (%s,%s,%s,%s,%s)',(*key,s.number,'42P07',str(e)))
+                            conn.execute(f'INSERT INTO {HISTORY}.errors(target_schema,migration_id,step,sqlstate,message) '
+                                         'VALUES (%s,%s,%s,%s,%s)',
+                                         (*key,s.number,'42701' if s.kind=='ALTER TABLE ADD COLUMN' else '42P07',str(e)))
                     except Exception as audit_error:
                         LOG.error('Falha ao registrar diagnóstico: %s',audit_error)
                     return 2
@@ -773,7 +848,7 @@ def db_run(args, m):
                 except psycopg.Error as e:
                     msg = str(e)
                     LOG.error('[%04d] fase=%s SQLSTATE=%s | %s\nSQL: %s',s.number,phase,e.sqlstate or '-',msg,s.sql)
-                    cause,action=guidance.error_guidance(e.sqlstate,phase,msg)
+                    cause,action=guidance.error_guidance(e.sqlstate,phase,msg,s.kind)
                     LOG.error('[%04d] CAUSA PROVÁVEL: %s',s.number,cause)
                     LOG.error('[%04d] COMO RESOLVER: %s',s.number,action)
                     LOG.error('[%04d] RETOMADA SEGURA: verifique o checkpoint com status antes de rodar apply com o mesmo arquivo.',s.number)
@@ -812,12 +887,6 @@ def db_run(args, m):
     finally:
         stop_monitor.set()
         if monitor: monitor.join(timeout=1)
-        if auto_verified:
-            LOG.warning('RESUMO ÍNDICES EQUIVALENTES: %d comando(s) reconhecido(s) sem repetir DDL: %s',
-                len(auto_verified), ', '.join(f'[{number}] {name}' for number,name in auto_verified))
-        if auto_renamed:
-            LOG.warning('RESUMO ÍNDICES COM NOMES ALTERNATIVOS: %d criado(s) sem alterar índice existente: %s',
-                len(auto_renamed), ', '.join(f'[{number}] {name}' for number,name in auto_renamed))
         conn.close()  # libera lock de sessão; transação não confirmada é descartada
 
 
@@ -836,9 +905,9 @@ def build_parser():
     # Os nomes, aliases, tipos, escolhas e defaults permanecem iguais aos da 0.5.0.
     commands = {
         'plan': ('Analisa o arquivo DDL sem conexão ao banco.', 'Lista famílias de comandos e SHA-256; não valida toda a sintaxe SQL.\nExemplo: ./pgddl plan atualizacao.ddl --full'),
-        'dry-run': ('Analisa locks, estrutura e dependências no banco (somente leitura).', 'Não aplica DDL nem cria histórico. Os locks observados podem mudar.\nExemplo: ./pgddl dry-run atualizacao.ddl -d erp -U postgres -p 15777 --verbose'),
+        'dry-run': ('Analisa locks, estrutura e dependências no banco (somente leitura).', 'Reconhece ANALYSE/ANALYZE e avalia alvos e locks sem atualizar estatísticas. Não aplica DDL nem cria histórico. Alerta quando CREATE TABLE/INDEX/SEQUENCE ou ADD COLUMN encontra objeto existente, equivalente ou não. Isso bloqueará apply. Retorna 4 quando há alertas. Ao final, resume apenas impedimentos prováveis do apply. Não simula alterações anteriores.\nExemplo: ./pgddl dry-run atualizacao.ddl -d erp -U postgres -p 15777 --verbose'),
         'status': ('Consulta o progresso, checkpoints e erros pendentes ou resolvidos.', 'Somente leitura no banco. Pode ser usado durante apply.\nExemplo: ./pgddl status atualizacao.ddl -d erp -U postgres -p 15777 --history --migrations'),
-        'apply': ('Aplica ou retoma o DDL na ordem original, com checkpoint por comando.', 'ALTERA O BANCO. Revise o SQL, faça backup e teste em clone.\nRetome com o mesmo arquivo, schema, papel e ID; não edite o arquivo.\nExemplos:\n  ./pgddl apply atualizacao.ddl -d erp -U postgres -p 15777 --max-steps 20\n  ./pgddl apply atualizacao.ddl -d erp -U postgres -p 15777 --lock-policy retry\n  ./pgddl apply atualizacao.ddl -d erp -U postgres -p 15777 --dependency-policy rebuild-views\nMaterialized views bloqueiam a reconstrução automática, mesmo quando autorizada.'),
+        'apply': ('Aplica ou retoma o DDL na ordem original, com checkpoint por comando.', 'Executa ANALYSE/ANALYZE para atualizar estatísticas com checkpoint próprio. ALTERA O BANCO. Revise o SQL, faça backup e teste em clone.\nRetome com o mesmo arquivo, schema, papel e ID; não edite o arquivo.\nExemplos:\n  ./pgddl apply atualizacao.ddl -d erp -U postgres -p 15777 --max-steps 20\n  ./pgddl apply atualizacao.ddl -d erp -U postgres -p 15777 --lock-policy retry\n  ./pgddl apply atualizacao.ddl -d erp -U postgres -p 15777 --dependency-policy rebuild-views\nViews materializadas populadas bloqueiam por segurança; views materializadas sem dados e sem metadados adicionais não suportados podem ser reconstruídas automaticamente.'),
         'ack': ('Reconhece manualmente o próximo passo pendente, sem executar seu SQL.', 'ALTERA O HISTÓRICO. Só use após verificar o efeito exato do DDL.\nExige --step, --reason e --yes. Não valida equivalência automaticamente.\nExemplo (número ilustrativo):\n  ./pgddl ack atualizacao.ddl -d erp -U postgres -p 15777 --step 20 --reason "Efeito verificado" --yes'),
         'dependencies': ('Identifica views dependentes de um ALTER COLUMN TYPE e exporta backup.', 'Somente leitura no banco; grava arquivos locais. Não reconstrói views.\nMATERIALIZED VIEW recebe destaque; backup é estrutural, não dos dados.\nExemplo: ./pgddl dependencies atualizacao.ddl -d erp -U postgres -p 15777 --step 20'),
         'report': ('Gera relatório HTML de execução, tempos, erros e histórico.', 'Somente leitura no banco; grava HTML local com metadados e SQL.\nExemplo: ./pgddl report atualizacao.ddl -d erp -U postgres -p 15777 --validate'),
@@ -901,18 +970,14 @@ global. Use o mesmo arquivo original na retomada e preserve o histórico.
             g.add_argument('--validate',action='store_true',help='Inclui verificação estrutural limitada no relatório.')
         if cmd=='validate': g.add_argument('--verbose',action='store_true',help='Mostra também as verificações com resultado OK.')
         if cmd=='dry-run':
-            g.add_argument('--verbose',action='store_true',help='Mostra todos os passos analisados, não somente alertas/resumo.')
-            g.add_argument('--locks-only',action='store_true',help='Analisa locks sem a análise estrutural e de dependências adicional.')
+            g.add_argument('--verbose',action='store_true',help='Mostra TODOS os passos e todos os impedimentos no resumo final (padrão limita para legibilidade).')
+            g.add_argument('--locks-only',action='store_true',help='Somente locks: DESATIVA o preflight de existência/equivalência e a análise estrutural.')
             g.add_argument('--max-steps',type=int,default=0,metavar='N',help='Limita passos pendentes analisados (padrão: 0, todos).')
         if cmd in ('apply','dependencies'):
             g.add_argument('--backup-dir',type=Path,metavar='DIRETORIO',help='Histórico das views (Windows: LOCALAPPDATA/PGDDL/views; Linux: ~/.local/state/pgddl/views).')
         if cmd=='dependencies': g.add_argument('--step',type=int,required=True,metavar='N',help='Número do passo ALTER COLUMN TYPE (obrigatório, começa em 1).')
         if cmd=='apply':
-            g.add_argument('--existing-index-policy',choices=['stop','verify'],default='stop',
-                           help='stop (padrão): erros 42P07 normais; verify: reconhece automaticamente apenas índices B-tree simples e estruturalmente equivalentes (nome, tabela, chaves, unicidade, método, opções, validade). Grava auditoria e aviso.')
-            g.add_argument('--index-name-conflict-policy',choices=['stop','rename-verified'],default='stop',
-                           help='stop (padrão): não altera nome; rename-verified: com --existing-index-policy verify, cria um novo índice de nome determinístico se o nome solicitado já pertencer a um índice de OUTRA tabela. Não mexe no índice anterior; verifica e audita a criação.')
-            g.add_argument('--dependency-policy',choices=['stop','rebuild-views'],default='stop',help='stop: exporta e pausa (padrão); rebuild-views: reconstrói apenas views comuns suportadas, em transação.')
+            g.add_argument('--dependency-policy',choices=['stop','rebuild-views'],default='rebuild-views',help='rebuild-views (padrão): reconstrói views comuns e materializadas sem dados suportadas, na mesma transação; stop: exporta e interrompe.')
             g.add_argument('--view-interface-policy',choices=['strict','verified-union'],default='strict',
                            help='strict (padrão): nenhuma normalização automática; verified-union: comprova VARCHAR -> VARCHAR(N) somente em UNION ALL reconhecido (aliases e origem literal controlada), com todas as origens uniformes. Exige rebuild-views. Altera contrato de metadados; avaliar consumidores.')
             g.add_argument('--allow-view-varchar-bound',action='append',default=[],metavar='SCHEMA.VIEW.COLUNA',
@@ -945,9 +1010,6 @@ def main(argv=None):
             raise RunnerError('Timeouts e max-steps devem ser >= 0.')
         if args.command=='apply' and (args.retry_interval <= 0 or args.retry_timeout <= 0):
             raise RunnerError('retry-interval e retry-timeout devem ser positivos.')
-        if (args.command=='apply' and args.index_name_conflict_policy == 'rename-verified' and
-                args.existing_index_policy != 'verify'):
-            raise RunnerError('--index-name-conflict-policy rename-verified exige --existing-index-policy verify.')
         if args.command=='apply' and args.view_interface_policy != 'strict' and args.dependency_policy != 'rebuild-views':
             raise RunnerError('--view-interface-policy verified-union exige --dependency-policy rebuild-views.')
         if args.command=='apply' and args.allow_view_varchar_bound:

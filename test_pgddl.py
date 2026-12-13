@@ -117,9 +117,9 @@ class Tests(unittest.TestCase):
     def test_dry_run_structural_alert(self):
         m=self.load(b'ALTER TABLE t ADD x integer;')
         args=SimpleNamespace(schema='public',max_steps=0,verbose=False,locks_only=False)
-        with patch('pgddl.read_state',return_value=None),patch('pgddl.relation_info',return_value=(1,'r')),patch('pgddl.lock_snapshot',return_value=[]),patch('pgddl.structural_snapshot',return_value=((0,-1,8192),{'x':('integer',False,False)},[])),self.assertLogs('pgddl',level='INFO') as log:
+        with patch('pgddl.read_state',return_value=None),patch('pgddl.relation_info',return_value=(1,'r')),patch('pgddl.lock_snapshot',return_value=[]),patch('pgddl.structural_snapshot',return_value=((0,-1,8192),{'x':('integer',False,False)},[])),patch('preflight_existing.column_verify.inspect',return_value=SimpleNamespace(state='verified',reason='tipo comprovado',evidence={})),self.assertLogs('pgddl',level='INFO') as log:
             self.assertEqual(dry_run(None,args,m,('public','lab'),'postgres'),4)
-            self.assertIn('COLUNA_EXISTENTE',' '.join(log.output))
+            self.assertIn('PREFLIGHT CREATE/ADD EXISTENTE EQUIVALENTE',' '.join(log.output))
 
 class ViewVarcharPolicyCLI(unittest.TestCase):
     def test_cli_defaults_to_no_approvals(self):

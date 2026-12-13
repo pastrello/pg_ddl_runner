@@ -51,10 +51,8 @@ class AlternativeNameTests(unittest.TestCase):
     def test_parser_defaults_and_requirements(self):
         p=pgddl.build_parser()
         a=p.parse_args(['apply','x.ddl','-d','erp'])
-        self.assertEqual(a.existing_index_policy,'stop')
-        self.assertEqual(a.index_name_conflict_policy,'stop')
-        a=p.parse_args(['apply','x.ddl','-d','erp','--existing-index-policy','verify','--index-name-conflict-policy','rename-verified'])
-        self.assertEqual(a.index_name_conflict_policy,'rename-verified')
+        self.assertFalse(hasattr(a,'existing_index_policy'))
+        self.assertFalse(hasattr(a, 'index_name_conflict_policy'))
     def test_audit_renamed_index(self):
         d={'registered':True,'total':1,'migrations':[],
             'applied':[dict(step=1,mode='executed',kind='CREATE INDEX',line=1,sql=CREATE,ms=42,

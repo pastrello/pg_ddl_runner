@@ -1,35 +1,127 @@
-# PG DDL Runner 0.5.2
+# PG DDL Runner 0.5.3-rc8 — versão principal na `main`
 
-Executor de arquivos DDL recorrentes do fornecedor do ERP para PostgreSQL. Mantém a ordem original, confirma cada comando separadamente e registra seu checkpoint no mesmo banco e na mesma transação. Não substitui backup, revisão do SQL, teste em clone ou janela de manutenção. Não oferece rollback global nem modifica o arquivo do fornecedor.
+Executor sequencial de DDL para PostgreSQL com checkpoint atômico por passo,
+hash do arquivo original e auditoria. Sem rollback global. Faça backup/snapshot
+e teste em clone antes de aplicar.
 
-## Versão principal: 0.5.2 (Linux e Windows)
+## Novidade rc6 — reconstrução automática de views (padrão)
 
-A versão 0.5.2 reúne a execução sequencial com checkpoints, reconstrução
-controlada de views, validação de UNION ALL (`verified-union`) e reconhecimento
-conservador de índices existentes (`--existing-index-policy verify`).
+No `apply`, `--dependency-policy rebuild-views` passa a ser **o padrão**, sem
+necessidade de informar o argumento. O programa identifica e reconstrói views
+comuns suportadas na **mesma transação do ALTER e checkpoint**; registra backup
+privado, restaura owner, ACLs e comentários e valida os metadados antes do commit.
+Qualquer falha reverte toda a etapa. Para forçar apenas diagnóstico e pausa,
+existe `--dependency-policy stop`.
 
-**Novo, opcional:** quando o nome pedido por um índice simples já pertence a
-índice comum de **outra tabela**, `--index-name-conflict-policy rename-verified`
-cria o índice na tabela correta sob um nome alternativo determinístico; não mexe
-no objeto existente e não muda a regra de unicidade. Exige `--existing-index-policy
-verify`. O nome efetivo e as provas de catálogo ficam no histórico. Sem essa
-opção, o conflito continua bloqueado.
+**Views materializadas** exigem uma distinção indispensável para não alterar dados:
+
+- **Sem dados** (`relispopulated=false`): a rc6 pode reconstruir automaticamente
+  somente quando não há índices, configurações especiais, dependências ou
+  metadados não suportados; usa `CREATE MATERIALIZED VIEW ... WITH NO DATA`,
+  preserva o estado não populado e valida a interface e as permissões.
+  O log mostra `AGUARDE: recriando VIEW MATERIALIZADA ...`, mensagens periódicas
+  se a operação demorar e confirmação final.
+- **Populadas** (`relispopulated=true`): **PARA antes do DROP**. Recriar com
+  `WITH DATA` recalcularia os resultados e poderia sobrescrever o conteúdo
+  anteriormente materializado (que pode estar intencionalmente desatualizado).
+  Os dados e índices existentes permanecem preservados; exige procedimento
+  de migração específico depois de análise.
+
+Se houver metadata incompatível, dependência inesperada, índice ou risco não
+comprovado, o runner **não remove a materializada e não confirma checkpoint**.
+Não execute `restore-views.sql` após um erro com rollback confirmado. O padrão
+`--view-interface-policy strict` continua inalterado; quando o caso histórico de
+`UNION ALL` exigir normalização `VARCHAR -> VARCHAR(N)`, o operador pode optar
+por `--view-interface-policy verified-union`, sob as provas já implementadas.
+
+O novo default não elimina necessidade de **snapshot**, janela de manutenção
+nem a homologação no banco real. Os testes locais não certificam SQL contra uma
+instância PostgreSQL operacional.
+
+## Nova regra de segurança — CREATE/ADD só quando o objeto não existe
+
+**Política padrão e obrigatória: qualquer colisão no CREATE/ADD interrompe o
+`apply`, mesmo que o objeto existente seja equivalente ao DDL.** A verificação
+não tenta corrigir, substituir, renomear, remover ou adaptar objetos existentes.
+
+Escopo dos comandos de criação suportados pelo parser atual:
+
+| Comando | Se o alvo já existe |
+|---|---|
+| `CREATE TABLE` | PARA, sem checkpoint |
+| `CREATE SEQUENCE` | PARA, sem checkpoint |
+| `CREATE INDEX` | PARA, sem checkpoint |
+| `CREATE UNIQUE INDEX` | PARA, sem checkpoint |
+| `ALTER TABLE ... ADD COLUMN` | PARA, sem checkpoint |
+
+`ADD COLUMN` usa sintaxe `ALTER TABLE`, mas **cria uma coluna**; por isso segue
+esta regra. `ALTER TABLE ... ALTER COLUMN TYPE` e `ALTER SEQUENCE ... RESTART`
+são operações de alteração, não recebem o bloqueio de criação; mantenha revisão
+de risco de dados para elas. Outros `CREATE` não previstos no escopo atual do
+parser são recusados em `plan`/`apply`, sem executar SQL arbitrário.
+
+Não existem mais as opções `--existing-*-policy` nem
+`--index-name-conflict-policy rename-verified`. `ack` permanece **manual** e
+exige verificar independentemente o efeito do comando, justificativa e confirmação.
+Ao substituir uma versão RC com checkpoints automáticos já gravados, os passos
+anteriores continuam no histórico: não são reexecutados ou convertidos.
+
+### Fluxo recomendado
 
 ```bash
-./pgddl apply /software/comandos-golf-508.ddl -H localhost -p 5333 -U postgres -d erp \
-  --dependency-policy rebuild-views \
+./pgddl plan /software/comandos-golf-508.ddl
+./pgddl dry-run -H localhost -p 15777 -U postgres -d erp \
+  /software/comandos-golf-508.ddl
+./pgddl apply -H localhost -p 15777 -U postgres -d erp \
   --view-interface-policy verified-union \
-  --existing-index-policy verify \
-  --index-name-conflict-policy rename-verified \
-  --max-steps 1
+  --max-steps 1 /software/comandos-golf-508.ddl
 ```
 
-As políticas default permanecem `strict` e `stop`; não existe bypass silencioso.
-Leia [RELEASE-NOTES-0.5.2.md](RELEASE-NOTES-0.5.2.md) para critérios exatos e
-[SOLUCAO-DE-PROBLEMAS.md](SOLUCAO-DE-PROBLEMAS.md) para mensagens e soluções
-operacionais. A conclusão de 5.046 passos foi informada no laboratório usando
-variantes anteriores; esta versão consolidada ainda requer uma execução de
-homologação em PostgreSQL real e Windows.
+`dry-run` é somente leitura; identifica CREATE/ADD com objeto existente e
+**mostra WARNING mesmo quando as definições coincidem**, além de destacar o
+primeiro bloqueio provável. `--verbose` exibe todos os casos. Por padrão,
+examina todos os passos pendentes; `--locks-only` desativa deliberadamente
+esse preflight e **não serve** para verificar objetos preexistentes.
+
+O preflight é uma fotografia do catálogo, não simula os DDLs anteriores.
+Pode informar `EQUIVALENTE`, `DIVERGENTE`, `NAO_COMPROVAVEL` ou
+`REVISAO_MANUAL` para detalhar a diferença, mas **todas as colisões CREATE/ADD
+são bloqueantes no `apply`**, mesmo `EQUIVALENTE`. Para uma base que já pode ter
+passado pelo mesmo DDL, a opção mais limpa é restaurar o estado anterior; não
+apague histórico nem use ACK em massa para simular instalação limpa.
+
+`apply` reavalia imediatamente antes de cada criação dentro da mesma
+transação do DDL e checkpoint. Se encontrar o objeto, registra o erro e **não
+confirma o passo**. Concorrência externa ainda pode ocasionar erro de unicidade
+do próprio PostgreSQL, igualmente protegido por rollback. ALTERs explícitos
+continuam sendo executados de acordo com o DDL e suas políticas de segurança.
+
+**Limitações:** testes automatizados com catálogos simulados e análise de sintaxe
+não substituem homologação em PostgreSQL real. A RC8 foi exercitada pelo
+operador em clone PostgreSQL 13.23 e promovida à branch `main` em 2026-12-13;
+continuar usando backup e `dry-run` antes de cada DDL novo.
+
+## Publicação da RC8 e limites de compatibilidade
+
+A versão 0.5.3-rc8 é o estado principal do código; o sufixo `rc8` é mantido
+para distinguir esta candidata de uma futura tag estável `v0.5.3`.
+O operador relatou testes de `apply` bem-sucedidos em clone PostgreSQL 13.23,
+com ACK manual e retomada após conflitos legítimos. A suíte automatizada local
+concluiu 141 testes.
+
+O runner configura `standard_conforming_strings=on` **apenas na sessão**;
+não modifica a configuração global `off` do servidor. O DDL ERP 5.09.10
+inspecionado não tem barras invertidas. DDLs futuros contendo `\` em literais
+comuns precisam de revisão da semântica antes do `apply`.
+
+Publicação local em clone oficial: `./publicar-github.sh /caminho/do/clone`
+pré-visualiza o diff e testa; adicionar `--push` executa o commit e push.
+
+## Histórico técnico de versões anteriores (comportamentos antigos descontinuados)
+
+As seções abaixo descrevem funcionalidades e políticas de versões anteriores.
+Qualquer menção a reconhecimento automático de CREATE/ADD ou renomeação
+`rename-verified` **não vale para a 0.5.3-rc8**.
 
 ## Verificação automática de interfaces em UNION ALL — 0.5.1-union2 (experimental)
 
@@ -259,7 +351,7 @@ A conexão é somente leitura. Não altera histórico nem executa DDL. Lista dep
   --dependency-policy rebuild-views --backup-dir /operacao/pgddl/views --max-steps 1
 ```
 
-Mantém o histórico 0.3, o mesmo arquivo, o mesmo schema, usuário e identificação de migração. `--max-steps 1` executa apenas o próximo comando pendente. Sem o parâmetro, processa os passos seguintes normalmente. Por padrão `--dependency-policy stop` exporta o diagnóstico e pausa quando encontra dependências; nenhum DROP automático ocorre. `rebuild-views` autoriza a reconstrução das views comuns suportadas, não de materialized views.
+Mantém o histórico 0.3, o mesmo arquivo, o mesmo schema, usuário e identificação de migração. `--max-steps 1` executa apenas o próximo comando pendente. Sem o parâmetro, processa os passos seguintes normalmente. Na versão histórica 0.4, `--dependency-policy stop` era o padrão e pausava quando encontrava dependências; nenhum DROP automático ocorre. `rebuild-views` autoriza a reconstrução das views comuns suportadas, não de materialized views.
 
 Antes de qualquer DROP, o runner exige superusuário sem SET ROLE prévio, adquire o pré-lock da tabela alvo, verifica novamente o grafo, captura definições com search_path seguro e grava os arquivos localmente com fsync. A partir da 0.4.1 não executa LOCK TABLE nas views: esse comando bloqueia recursivamente as tabelas de origem e exige privilégios do owner da view (SQLSTATE 42501 reproduzido no PostgreSQL 16.15). Cada DROP VIEW RESTRICT adquire os próprios locks, respeitando o lock_timeout configurado (positivo obrigatório para reconstrução, padrão 3 s por lock). Não há NOWAIT garantido durante DROP/CREATE; não há retry automático dessas etapas. Após o backup, grafo e metadados são novamente comparados antes de iniciar os DROPs. **É obrigatório não realizar DDL concorrente sobre as views e suas dependências**: o pré-lock da tabela não impede toda alteração concorrente em views, e a comparação não elimina a janela entre leitura e DROP. Use janela de manutenção. Nenhuma sessão é encerrada e nenhum privilégio adicional é concedido nas tabelas de origem.
 
@@ -304,7 +396,7 @@ Em `retry`, só uma falha SQLSTATE 55P03 durante o pré-lock, antes da execuçã
 ./pgddl dry-run comandos-erp-508-parana.ddl -d erp_lab -U postgres --locks-only
 ```
 
-A análise estrutural (padrão) acrescenta:
+A análise estrutural legada (descrição histórica das versões 0.3–0.5.2; na RC4 os verificadores estritos complementam esses avisos) acrescentava:
 
 - `COLUNA_EXISTENTE`: tipo atual e esperado para tipos simples, presença de default e NOT NULL. Mesmo tipo não significa equivalência. Colunas repetidas no arquivo e alvos de ALTER TYPE ausentes também são sinalizados.
 - `NOME_INDICE_EXISTENTE`: nome já utilizado no schema da tabela existente. `COLUNA_INDICE_AUSENTE` verifica chaves simples em tabelas existentes, considerando ADD COLUMN anteriores no arquivo.
@@ -312,7 +404,7 @@ A análise estrutural (padrão) acrescenta:
 - `ALTER_TYPE_REVISAR`, `INDICE_UNICO_REVISAR`, `SEQUENCE_EXISTENTE_REVISAR`: alertas de impacto, possíveis reescritas, duplicidades de dados ou reutilização de valores. Não examina dados.
 - `IMPACTO_ESTIMADO`: tamanho aproximado do heap (`relpages × block_size`) e `reltuples` para ALTER TYPE e índices, sem varrer a tabela. Catálogo pode estar desatualizado, valores zero ou -1 podem indicar ausência de estatística; não inclui índices, TOAST ou descendentes de partições. Não estima tempo ou espaço livre.
 
-O relatório é indicativo e não valida toda a estrutura futura (CREATE TABLE não tem suas colunas interpretadas, tipos complexos não são comparados). Código 4 agora também inclui alertas estruturais, inclusive candidatos a redundância; avisos de impacto informativos isolados não alteram o retorno. O dry run mantém conexão somente leitura e não pede LOCK TABLE; consultas de catálogo ainda usam locks internos normais. `--locks-only` preserva a análise anterior.
+O relatório continua indicativo e não valida toda a estrutura futura. A partir da RC4, CREATE TABLE existente e simples tem sua estrutura comparada rigorosamente; formas complexas não são aceitas como equivalentes. Código 4 agora também inclui alertas estruturais, inclusive candidatos a redundância; avisos de impacto informativos isolados não alteram o retorno. O dry run mantém conexão somente leitura e não pede LOCK TABLE; consultas de catálogo ainda usam locks internos normais. `--locks-only` preserva a análise anterior.
 
 ## Compatibilidade e validação 0.3.0
 
@@ -416,8 +508,67 @@ Em uma migração retomável, `CREATE INDEX` pode encontrar um índice com o mes
 ./pgddl apply -H localhost -p 5333 -U postgres -d erp \
   --dependency-policy rebuild-views \
   --view-interface-policy verified-union \
-  --existing-index-policy verify \
   /software/comandos-golf-508.ddl
 ```
 
-O padrão é `--existing-index-policy stop`: colisões continuam sendo erros. No modo `verify`, o runner compara tabela, colunas e ordem, unicidade, método, validade, collations, operator classes e propriedades relevantes. Se equivalentes, não recria o índice, mas registra um checkpoint auditado **como reconhecimento automático**, separado de `ack` manual no status/relatório. Se houver diferença, recusa; não aplica `IF NOT EXISTS` indiscriminado. Consulte [RELEASE-NOTES-INDEX1.md](RELEASE-NOTES-INDEX1.md) para critérios e limites. Recomendado testar com `--max-steps 1` em clone primeiro.
+HISTÓRICO (não se aplica à RC5): historicamente o padrão era `--existing-index-policy stop`. Na 0.5.3-rc3, o modo `verify` era interno; o runner compara tabela, colunas e ordem, unicidade, método, validade, collations, operator classes e propriedades relevantes. Se equivalentes, não recria o índice, mas registra um checkpoint auditado **como reconhecimento automático**, separado de `ack` manual no status/relatório. Se houver diferença, recusa; não aplica `IF NOT EXISTS` indiscriminado. Consulte [RELEASE-NOTES-INDEX1.md](RELEASE-NOTES-INDEX1.md) para critérios e limites. Recomendado testar com `--max-steps 1` em clone primeiro.
+
+## Histórico: 0.5.3-rc2 — CREATE TABLE existente
+
+A verificação **interna** de `CREATE TABLE` reconhece uma tabela
+que já possua definição **simples e rigorosamente equivalente** na mesma base/schema.
+A verificação padrão é `verify` com parada obrigatória em divergências. A comparação preserva nome, posição,
+tipo/precisão/escala e nulabilidade de **todas** as colunas, e exige ausência
+de estruturas adicionais não especificadas, como índices, constraints,
+triggers, policies, herança, permissões ou configurações não padrão. Também
+exige proprietários e atributos de tabela compatíveis com a criação corrente.
+Qualquer divergência, sintaxe complexa ou verificação inconclusiva interrompe
+sem modificar a tabela. O reconhecimento é auditável e atômico com o
+checkpoint. Consulte `RELEASE-NOTES-0.5.3-rc2.md` e teste primeiro com
+`--max-steps 1` em banco clonado.
+
+## Versão 0.5.3-rc7 — resumo operacional de impedimentos no dry-run
+
+O `dry-run` preserva os avisos e a análise estrutural existentes e, **ao final**,
+mostra `DRY RUN: IMPEDIMENTOS PARA APPLY` com **somente condições que podem
+impedir a execução**. Os blocos são:
+
+- **Bloqueios identificados na fotografia:** todos os `CREATE`/`ADD COLUMN`
+  cujo objeto já existe, inclusive quando é equivalente. A política de `apply`
+  continua sendo **parar**; não executa `ACK` nem adapta objetos.
+- **Outros impedimentos potenciais:** alvos ausentes ou de tipo incompatível,
+  duplicações de criação no DDL, referências a colunas ausentes, locks
+  atualmente observados e materialized views populadas dependentes.
+
+O bloco final tem total por grupo, agrupamento por motivo, passo, linha, objeto e
+explicação. Mostra os primeiros 20 itens e oferece `--verbose` para todos os
+itens do resumo. Não aparecem ali avisos genéricos como `IMPACTO_ESTIMADO`,
+`ALTER_TYPE_REVISAR` e `VIEW_DEPENDENTE` comuns, pois não comprovam um bloqueio.
+
+Os impedimentos são uma previsão sobre o estado atual do catálogo, **não** uma
+simulação sequencial dos comandos anteriores nem uma garantia de resultado do
+`apply`. A análise permanece 100% somente leitura. `--locks-only` omite essa
+verificação intencionalmente e avisa que o resumo está indisponível.
+
+
+## PostgreSQL ANALYSE / ANALYZE (0.5.3-rc8)
+
+O DDL ERP 5.09.10 contém comandos `Analyse tabela;`. PostgreSQL aceita `ANALYSE` como sinônimo de `ANALYZE`. O runner aceita **somente** `ANALYSE <tabela>;` e `ANALYZE <tabela>;`, com identificador opcionalmente qualificado/entre aspas.
+
+- `plan` reconhece ambos; cada comando tem hash, número e checkpoint próprios.
+- `dry-run` considera existência da tabela e possíveis locks; **não executa ANALYZE nem atualiza estatísticas**.
+- `apply` executa o SQL original e registra o checkpoint na transação do passo. `ANALYZE` atualiza estatísticas do planejador, não linhas de negócio; pode levar tempo e disputar locks `SHARE UPDATE EXCLUSIVE`.
+- Opções ou múltiplas tabelas em um só comando `ANALYZE` continuam rejeitadas (fail closed).
+- A política de bloqueio para `CREATE`/`ADD COLUMN` existentes não foi modificada.
+- A configuração do servidor `standard_conforming_strings` não é modificada globalmente; continua valendo a configuração de sessão já existente na RC7.
+
+**ATENÇÃO:** este suporte foi validado por testes locais e parse completo do DDL anexado; a execução em PostgreSQL real ainda é necessária.
+
+
+## CREATE VIEW restrito (0.5.3-rc8)
+
+Aceita apenas views novas na forma `CREATE VIEW nome AS SELECT * FROM origem1 UNION ALL SELECT * FROM origem2 [UNION ALL ...];`. `CREATE OR REPLACE VIEW`, view com `WHERE`, `UNION` sem `ALL`, `CREATE VIEW AS SELECT` genérico e consultas arbitrárias não são aceitos.
+
+Uma VIEW já existente **bloqueia o apply**, mesmo se a definição parecer igual. O `dry-run` sinaliza a colisão como impedimento. Não executa `CREATE VIEW` em leitura.
+
+No DDL ERP 5.09.10 analisado: 4.735 comandos, incluindo 671 `ANALYSE` e 27 `CREATE VIEW` `UNION ALL`.

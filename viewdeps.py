@@ -1,4 +1,4 @@
-"""Conservative catalog-assisted recreation of ordinary views (PostgreSQL 13+)."""
+"""Conservative transactional rebuild of ordinary views and safely empty materialized views (PostgreSQL 13+)."""
 import datetime
 import json
 import os
@@ -7,11 +7,36 @@ import tempfile
 import platform_paths
 import union_validator
 import logging
+from contextlib import contextmanager
+import threading
+import time
 
 LOG = logging.getLogger('pgddl')
 
 class DependencyError(Exception):
     pass
+
+
+@contextmanager
+def progress_notice(node, *, phase="criando", interval=15):
+    """Operator heartbeat without reading/querying the connection from another thread."""
+    kind='VIEW MATERIALIZADA' if node['kind']=='m' else 'VIEW'
+    qualified=node['schema']+'.'+node['name']
+    start=time.monotonic()
+    done=threading.Event()
+    def notify():
+        while not done.wait(interval):
+            LOG.warning('AGUARDE: recriando %s %s (etapa: %s); decorrido %.0fs. O processo segue em execução.',
+                        kind,qualified,phase,time.monotonic()-start)
+    LOG.warning('AGUARDE: recriando %s %s (etapa: %s); aguarde a validação e a confirmação transacional.',kind,qualified,phase)
+    thread=threading.Thread(target=notify,daemon=True,name='pgddl-view-rebuild-status')
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(timeout=1)
+        LOG.info('RECRIAÇÃO %s %s: etapa %s encerrada em %.2fs.',kind,qualified,phase,time.monotonic()-start)
 
 
 def topo(nodes, edges):
@@ -62,7 +87,7 @@ def discover(conn, oid, col, only=False):
 def report(nodes, step):
     for n in nodes:
         if n['kind']=='m':
-            LOG.warning('[%04d] !!! MATERIALIZED VIEW !!! %s.%s owner=%s populada=%s | RECONSTRUÇÃO AUTOMÁTICA BLOQUEADA',step,n['schema'],n['name'],n['owner'],n['populated'])
+            LOG.warning('[%04d] !!! MATERIALIZED VIEW !!! %s.%s owner=%s populada=%s | %s',step,n['schema'],n['name'],n['owner'],n['populated'], 'BLOQUEIO SE POPULADA: dados não são recalculados automaticamente' if n['populated'] else 'ELEGÍVEL SOMENTE se vazia e sem metadados não suportados')
         else:
             LOG.warning('[%04d] DEPENDÊNCIA VIEW %s.%s owner=%s (%s)',step,n['schema'],n['name'],n['owner'],'direta' if n['direct'] else 'indireta')
     if nodes: LOG.warning('[%04d] DEPENDÊNCIAS: views=%s MATERIALIZED VIEWS=%s',step,sum(n['kind']=='v' for n in nodes),sum(n['kind']=='m' for n in nodes))
@@ -102,11 +127,23 @@ def snapshot(conn, node):
     if any(g[1]!=owner for g in grants): reasons.append('GRANT com grantor diferente do owner')
     if any(g[3] not in ('SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN') for g in grants): reasons.append('privilégio desconhecido')
     if any(o.split('=',1)[0] not in ('security_barrier','security_invoker','check_option') or '=' not in o for o in options or []): reasons.append('opção de view não suportada')
-    if kind=='m': reasons.append('MATERIALIZED VIEW: dados e índices não serão reconstruídos')
     if not definition: reasons.append('definição indisponível')
     indexes=conn.execute('SELECT pg_catalog.pg_get_indexdef(indexrelid) FROM pg_catalog.pg_index WHERE indrelid=%s ORDER BY indexrelid',(oid,)).fetchall()
+    storage=None
+    if kind=='m':
+        # Populated MVs can contain an intentionally stale snapshot. Recomputing
+        # with WITH DATA could change stored rows, even when no SQL UPDATE exists.
+        # Only structurally simple MVs already WITH NO DATA can be recreated.
+        storage=conn.execute('''SELECT c.relpersistence,c.reltablespace,am.amname
+          FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON am.oid=c.relam
+          WHERE c.oid=%s''',(oid,)).fetchone()
+        if populated: reasons.append('MATERIALIZED VIEW populada: recalcular dados pode modificar resultados previamente materializados')
+        if indexes: reasons.append('MATERIALIZED VIEW com índices: restauração automática de índices não homologada')
+        if options: reasons.append('MATERIALIZED VIEW com opções de armazenamento: não suportado')
+        if storage != ('p',0,'heap'): reasons.append('MATERIALIZED VIEW com tablespace, access method ou persistência não padrão')
     if indexes and kind=='v': reasons.append('índices inesperados')
-    return dict(node,definition=definition,options=options or [],comment=comment,columns=cols,acl=grants,issues=reasons,indexes=[r[0] for r in indexes],populated=populated)
+    return dict(node,definition=definition,options=options or [],comment=comment,columns=cols,acl=grants,
+                issues=reasons,indexes=[r[0] for r in indexes],populated=populated,materialized_storage=storage)
 
 
 def qname(n):
@@ -121,12 +158,19 @@ def statements(conn, n):
     q=qname(n); owner=sql.Identifier(n['owner'])
     cols=sql.SQL(', ').join(sql.Identifier(c[1]) for c in n['columns'])
     definition=n['definition'].rstrip().removesuffix(';')
-    commands=[sql.SQL('CREATE VIEW {} ({}) AS {}').format(q,cols,sql.SQL(definition)),
-              sql.SQL('ALTER VIEW {} OWNER TO {}').format(q,owner)]
+    if n['kind']=='m':
+        # WITH NO DATA is essential: never populate/refresh an MV implicitly.
+        commands=[sql.SQL('CREATE MATERIALIZED VIEW {} ({}) AS {} WITH NO DATA').format(q,cols,sql.SQL(definition)),
+                  sql.SQL('ALTER MATERIALIZED VIEW {} OWNER TO {}').format(q,owner)]
+    else:
+        commands=[sql.SQL('CREATE VIEW {} ({}) AS {}').format(q,cols,sql.SQL(definition)),
+                  sql.SQL('ALTER VIEW {} OWNER TO {}').format(q,owner)]
     if n['options']:
         opts=sql.SQL(', ').join(sql.SQL('{} = {}').format(sql.Identifier(o.split('=',1)[0]),sql.Literal(o.split('=',1)[1])) for o in n['options'])
         commands.append(sql.SQL('ALTER VIEW {} SET ({})').format(q,opts))
-    if n['comment'] is not None: commands.append(sql.SQL('COMMENT ON VIEW {} IS {}').format(q,sql.Literal(n['comment'])))
+    if n['comment'] is not None:
+        kind=sql.SQL('MATERIALIZED VIEW' if n['kind']=='m' else 'VIEW')
+        commands.append(sql.SQL('COMMENT ON {} {} IS {}').format(kind,q,sql.Literal(n['comment'])))
     for c in n['columns']:
         if c[6] is not None: commands.append(sql.SQL('COMMENT ON COLUMN {}.{} IS {}').format(q,sql.Identifier(c[1]),sql.Literal(c[6])))
     commands.append(sql.SQL('SET LOCAL ROLE {}').format(owner))
@@ -205,6 +249,15 @@ def validation_differences(original, recreated, approved_columns=()):
     issues=[]
     if recreated['issues']:
         issues.append('novas restrições de metadados: ' + ', '.join(recreated['issues']))
+    if original.get('kind','v') != recreated.get('kind','v'):
+        issues.append('tipo de objeto alterado')
+    if original.get('kind','v')=='m':
+        if original['populated'] != recreated['populated']:
+            issues.append('estado de população da MATERIALIZED VIEW alterado')
+        if original.get('materialized_storage') != recreated.get('materialized_storage'):
+            issues.append('armazenamento da MATERIALIZED VIEW alterado')
+        if original['indexes'] != recreated['indexes']:
+            issues.append('índices da MATERIALIZED VIEW alterados')
     if not interface_ok(original['columns'], recreated['columns'], approved_columns):
         old_cols=original['columns']; new_cols=recreated['columns']
         changes=[]
@@ -262,7 +315,11 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
     before_path=conn.execute("SELECT current_setting('search_path')").fetchone()[0]
     conn.execute('SET LOCAL search_path TO pg_catalog')
     reason=None
-    if any(n['kind']=='m' for n in nodes): reason='MATERIALIZED VIEW presente; resolução manual obrigatória.'
+    if any(n['kind']=='m' and n['populated'] for n in nodes):
+        reason='MATERIALIZED VIEW populada: não é seguro recalcular/descartar os dados materializados automaticamente.'
+        LOG.error('[%04d] MATERIALIZED VIEW POPULADA: operação bloqueada ANTES do DROP. '
+                  'A recriação exigiria reexecutar a consulta e poderia alterar os dados; '
+                  'use diagnóstico e procedimento específico.',step.number)
     if rebuild and not reason:
         role_ok=conn.execute('SELECT session_user=current_user AND r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname=current_user').fetchone()[0]
         if not role_ok: reason='Reconstrução automática exige superusuário sem SET ROLE prévio.'
@@ -287,7 +344,10 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
             else:
                 LOG.info('VIEW UNION ALL CANDIDATA %s.%s: %d ramos, %d colunas; comprovação final somente após DDL',
                          n['schema'], n['name'], len(branches), len(branches[0].columns))
-        if n['kind']=='m': LOG.warning('!!! MATERIALIZED VIEW !!! %s.%s: índices=%d; conteúdo não exportado.',n['schema'],n['name'],len(n['indexes']))
+        if n['kind']=='m':
+            LOG.warning('MATERIALIZED VIEW %s.%s: populada=%s, índices=%d; '
+                        'recriação automática permitida APENAS com WITH NO DATA, sem índices nem metadados não suportados.',
+                        n['schema'],n['name'],n['populated'],len(n['indexes']))
         if n['issues']: LOG.warning('VIEW %s.%s: %s',n['schema'],n['name'],', '.join(n['issues']))
     path=write_backup(conn,captured,edges,args,step,manifest,reason)
     if not rebuild:
@@ -300,11 +360,21 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
     if check_nodes!=nodes or check_edges!=edges: raise DependencyError(f'Grafo de views mudou após backup={path}; nenhuma alteração aplicada.')
     if [snapshot(conn,n) for n in nodes]!=captured:
         raise DependencyError(f'Metadados mudaram após backup={path}; nenhuma alteração aplicada.')
-    # Only this explicit policy can drop; RESTRICT never removes normal external dependencies.
+    # Auto-rebuild is the default only for proved-supported objects. RESTRICT
+    # never deletes objects outside the captured dependency graph.
+    LOG.warning('[%04d] RECONSTRUÇÃO TRANSACIONAL: %d views comuns, %d materializadas sem dados. '
+                'Aguarde; qualquer falha reverte o DDL e a recriação.',step.number,
+                sum(n['kind']=='v' for n in captured),sum(n['kind']=='m' for n in captured))
     for n in reversed(captured):
-        LOG.info('VIEW BEGIN DROP VIEW RESTRICT %s.%s',n['schema'],n['name'])
-        conn.execute(sql.SQL('DROP VIEW {} RESTRICT').format(qname(n)))
-        LOG.info('VIEW OK DROP VIEW RESTRICT %s.%s',n['schema'],n['name'])
+        obj='MATERIALIZED VIEW' if n['kind']=='m' else 'VIEW'
+        LOG.info('VIEW BEGIN DROP %s RESTRICT %s.%s',obj,n['schema'],n['name'])
+        command=sql.SQL('DROP {} {} RESTRICT').format(sql.SQL(obj),qname(n))
+        if n['kind']=='m':
+            with progress_notice(n,phase='DROP RESTRICT transacional'):
+                conn.execute(command)
+        else:
+            conn.execute(command)
+        LOG.info('VIEW OK DROP %s RESTRICT %s.%s',obj,n['schema'],n['name'])
     conn.execute("SELECT set_config('search_path',%s,true)",(before_path,))
     LOG.info('VIEW BEGIN DDL ORIGINAL passo=%04d',step.number)
     conn.execute(step.sql,prepare=True)
@@ -316,7 +386,11 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
             words=command.as_string(conn).split()
             label=' '.join(words[:2]) if words[0] not in ('DO','GRANT') else words[0]
             LOG.info('VIEW BEGIN %s %s.%s',label,n['schema'],n['name'])
-            conn.execute(command)
+            if n['kind']=='m' and words[:3]==['CREATE','MATERIALIZED','VIEW']:
+                with progress_notice(n,phase='CREATE WITH NO DATA'):
+                    conn.execute(command)
+            else:
+                conn.execute(command)
             LOG.info('VIEW OK %s %s.%s',label,n['schema'],n['name'])
         LOG.info('VIEW BEGIN VALIDATE %s.%s',n['schema'],n['name'])
         oid=conn.execute('SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace ns ON ns.oid=c.relnamespace WHERE ns.nspname=%s AND c.relname=%s',(n['schema'],n['name'])).fetchone()[0]
@@ -383,6 +457,8 @@ def process(conn, nodes, edges, args, step, manifest, rebuild=False):
                 af.write('\n');af.flush();os.fsync(af.fileno())
             platform_paths.sync_directory(audit_file.parent)
             LOG.warning('AUDITORIA DE ALTERAÇÃO AUTORIZADA: %s',audit_file)
-        LOG.info('VIEW RECRIADA E VALIDADA %s.%s',n['schema'],n['name'])
+        LOG.info('%s RECRIADA E VALIDADA %s.%s (populada=%s)',
+                 'MATERIALIZED VIEW' if n['kind']=='m' else 'VIEW',
+                 n['schema'],n['name'],n['populated'] if n['kind']=='m' else 'n/a')
     conn.execute("SELECT set_config('search_path',%s,true)",(before_path,))
     return path

@@ -2,6 +2,16 @@
 
 O mesmo executor PostgreSQL da versão Linux agora dispõe de instalador e lançador para Windows 10/11 e Windows Server (ambiente Python 3.10+ x64). **Os checkpoints, hashes, identificadores e comandos SQL são os mesmos**, pois a execução ocorre no PostgreSQL; o sistema operacional do cliente não os modifica. Suporte Windows em fase de validação: testes offline disponíveis, ainda não homologado contra PostgreSQL a partir de um host Windows.
 
+## Política de views na 0.5.3-rc7
+
+No `apply`, `--dependency-policy rebuild-views` é **padrão**. Views comuns
+suportadas são recriadas transacionalmente; `--dependency-policy stop` força
+apenas o diagnóstico. Views materializadas **não populadas**, sem índices ou
+metadados especiais, podem ser recriadas com `WITH NO DATA`, exibindo
+`AGUARDE: recriando VIEW MATERIALIZADA ...`; materializadas populadas
+**bloqueiam antes de DROP**, para não recalcular/substituir dados armazenados.
+`--view-interface-policy strict` permanece padrão para mudanças na interface.
+
 ## Instalação sem administrador
 
 1. Instale **Python 3.10 ou superior** para Windows, com `venv`, `pip` e acesso à internet (ou cache local das dependências). O instalador utiliza `py -3` ou `python` no PATH. Recomenda-se Python 3.12 x64.
@@ -35,7 +45,7 @@ Configure a credencial pelo mecanismo oficial libpq: o arquivo `%APPDATA%\postgr
 .\pgddl.cmd apply "C:\dados\atualizacao.ddl" -H 10.10.10.20 -p 15777 -d erp -U postgres --max-steps 1
 ```
 
-Sem `--yes`, `apply` pede confirmação do nome do banco quando executado interativamente. A reconstrução de views comuns permanece **desabilitada por padrão** (`--dependency-policy stop`). Nenhuma materialized view é reconstruída automaticamente. Não utilize `--dependency-policy rebuild-views` sem revisar e autorizar o comportamento no banco específico.
+Sem `--yes`, `apply` pede confirmação do nome do banco quando executado interativamente. Na 0.5.3-rc7 a reconstrução de views suportadas é **padrão**; materializadas sem dados e sem metadados complexos também podem ser recriadas. Materializadas populadas continuam bloqueadas por segurança. Valide a mudança no banco de testes.
 
 ## Diretórios de trabalho
 
@@ -114,14 +124,14 @@ interfaces e checkpoints têm as mesmas regras do Linux.
 O Windows aceita a mesma política da CLI Linux. Exemplo:
 
 ```cmd
-pgddl.cmd apply -H localhost -p 5333 -U postgres -d erp --existing-index-policy verify --dependency-policy rebuild-views --view-interface-policy verified-union --max-steps 1 comandos-golf-508.ddl
+pgddl.cmd apply -H localhost -p 5333 -U postgres -d erp --dependency-policy rebuild-views --view-interface-policy verified-union --max-steps 1 comandos-golf-508.ddl
 ```
 
-O padrão continua sendo `stop`. Veja `RELEASE-NOTES-INDEX1.md`; índices divergentes não recebem checkpoint, e o reconhecimento automático aparece separado do `ack` manual no relatório.
+A partir da 0.5.3-rc3, a verificação é interna. Veja `RELEASE-NOTES-INDEX1.md` para o histórico; índices divergentes não recebem checkpoint, e o reconhecimento automático aparece separado do `ack` manual no relatório.
 
 ## Políticas adicionais da versão 0.5.2
 
-A aplicação Windows suporta `--existing-index-policy verify` e a opção explícita
+A aplicação Windows verifica automaticamente índices existentes e suporta a opção explícita
 `--index-name-conflict-policy rename-verified`, bem como as políticas de views.
 Veja `RELEASE-NOTES-0.5.2.md` e `SOLUCAO-DE-PROBLEMAS.md`. O padrão continua
 conservador; a integração com servidor PostgreSQL partindo do Windows precisa
