@@ -1,8 +1,19 @@
-# PG DDL Runner no Windows — 0.5.1
+# PG DDL Runner no Windows — 0.5.3-rc8 (main)
 
 O mesmo executor PostgreSQL da versão Linux agora dispõe de instalador e lançador para Windows 10/11 e Windows Server (ambiente Python 3.10+ x64). **Os checkpoints, hashes, identificadores e comandos SQL são os mesmos**, pois a execução ocorre no PostgreSQL; o sistema operacional do cliente não os modifica. Suporte Windows em fase de validação: testes offline disponíveis, ainda não homologado contra PostgreSQL a partir de um host Windows.
 
-## Política de views na 0.5.3-rc7
+**Para baixar e instalar o pacote atual**, comece pelo guia
+[INSTALACAO.md](INSTALACAO.md). Use `Code → Download ZIP` na
+[main do GitHub](https://github.com/pastrello/pg_ddl_runner), extraia numa
+pasta gravável e execute `.\\install-windows.cmd`. A versão instalada pode
+ser confirmada com `.\\pgddl.cmd --version`.
+
+**Atenção à política atual:** `CREATE`/`ADD COLUMN` de objeto existente
+bloqueia o `apply`, mesmo quando equivalente. A opção histórica
+`--index-name-conflict-policy rename-verified` foi removida; `ack` é
+manual, justificado e não deve ser usado em massa.
+
+## Política de views na 0.5.3-rc8
 
 No `apply`, `--dependency-policy rebuild-views` é **padrão**. Views comuns
 suportadas são recriadas transacionalmente; `--dependency-policy stop` força
@@ -129,10 +140,12 @@ pgddl.cmd apply -H localhost -p 5333 -U postgres -d erp --dependency-policy rebu
 
 A partir da 0.5.3-rc3, a verificação é interna. Veja `RELEASE-NOTES-INDEX1.md` para o histórico; índices divergentes não recebem checkpoint, e o reconhecimento automático aparece separado do `ack` manual no relatório.
 
-## Políticas adicionais da versão 0.5.2
+## Histórico de políticas da versão 0.5.2 (não utilizar na 0.5.3-rc8)
 
-A aplicação Windows verifica automaticamente índices existentes e suporta a opção explícita
-`--index-name-conflict-policy rename-verified`, bem como as políticas de views.
-Veja `RELEASE-NOTES-0.5.2.md` e `SOLUCAO-DE-PROBLEMAS.md`. O padrão continua
-conservador; a integração com servidor PostgreSQL partindo do Windows precisa
-ser homologada no ambiente final.
+A política `--index-name-conflict-policy rename-verified` existiu na 0.5.2,
+mas **não está disponível na versão atual**. Na 0.5.3-rc8, `CREATE` ou
+`ADD COLUMN` que encontra objeto existente bloqueia o `apply`, sem
+reconhecimento ou renomeação automática. Consulte
+[INSTALACAO.md](INSTALACAO.md) e [SOLUCAO-DE-PROBLEMAS.md](SOLUCAO-DE-PROBLEMAS.md).
+A integração com servidor PostgreSQL a partir de host Windows continua
+dependente de homologação no ambiente final.
