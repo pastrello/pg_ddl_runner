@@ -1,4 +1,10 @@
-# PG DDL Runner 0.5.3-rc8 — versão principal na `main`
+# PG DDL Runner 0.5.3-rc9 — candidata (branch de testes)
+
+> Esta branch contém a candidata **0.5.3-rc9**. A `main` continua em
+> **0.5.3-rc8** até a homologação. A RC9 acrescenta suporte restrito a
+> `ALTER COLUMN SET NOT NULL`, `DROP NOT NULL` e `DROP DEFAULT`.
+> Veja [notas e procedimento de teste](RELEASE-NOTES-0.5.3-rc9.md).
+
 
 Executor sequencial de DDL para PostgreSQL com checkpoint atômico por passo,
 hash do arquivo original e auditoria. Sem rollback global. Faça backup/snapshot
