@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PG DDL Runner 0.5.3-rc8 — executor sequencial de DDL PostgreSQL."""
+"""PG DDL Runner 0.5.3-rc9 — executor sequencial de DDL PostgreSQL."""
 import argparse
 import collections
 import dataclasses
@@ -23,8 +23,9 @@ import guidance
 import preflight_existing
 import creation_guard
 import dryrun_issues
+import column_properties
 
-VERSION = '0.5.3-rc8'
+VERSION = '0.5.3-rc9'
 HISTORY = '_pgddl_runner'
 LOCK_KEY = 726340125503884297  # global por banco, entre instâncias deste runner
 LOG = logging.getLogger('pgddl')
@@ -72,6 +73,9 @@ class Manifest:
 # Escopo propositalmente conservador: arquivo do fornecedor, não SQL arbitrário.
 RULES = [
     ('ALTER TABLE ADD COLUMN', r'ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[\w.\"]+\s+ADD\s+(?:COLUMN\s+)?'),
+    ('ALTER TABLE ALTER COLUMN SET NOT NULL', r'ALTER\s+TABLE\s+(?:ONLY\s+)?[\w.\"]+\s+ALTER\s+(?:COLUMN\s+)?[\w\"]+\s+SET\s+NOT\s+NULL\s*$'),
+    ('ALTER TABLE ALTER COLUMN DROP NOT NULL', r'ALTER\s+TABLE\s+(?:ONLY\s+)?[\w.\"]+\s+ALTER\s+(?:COLUMN\s+)?[\w\"]+\s+DROP\s+NOT\s+NULL\s*$'),
+    ('ALTER TABLE ALTER COLUMN DROP DEFAULT', r'ALTER\s+TABLE\s+(?:ONLY\s+)?[\w.\"]+\s+ALTER\s+(?:COLUMN\s+)?[\w\"]+\s+DROP\s+DEFAULT\s*$'),
     ('ALTER TABLE ALTER COLUMN TYPE', r'ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[\w.\"]+\s+ALTER\s+(?:COLUMN\s+)?[\w\"]+\s+(?:SET\s+DATA\s+)?TYPE\s+'),
     ('CREATE UNIQUE INDEX', r'CREATE\s+UNIQUE\s+INDEX\s+'),
     ('CREATE INDEX', r'CREATE\s+INDEX\s+'),
@@ -141,6 +145,10 @@ def classify(sql, line):
         raise RunnerError(f'Linha {line}: schema de controle reservado.')
     for kind, pattern in RULES:
         if re.match(pattern, sql, re.I):
+            if kind in column_properties.KINDS:
+                prop = column_properties.parse(sql)
+                if prop is None or kind != 'ALTER TABLE ALTER COLUMN ' + prop.action:
+                    break
             # ANALYSE e ANALYZE são sinônimos no PostgreSQL. Suportamos
             # apenas uma tabela por comando, sem opções/colunas, de forma explícita.
             if kind == 'ANALYZE' and not re.fullmatch(rf'ANALY[ZS]E\s+{REL}\s*', sql, re.I):
@@ -404,6 +412,9 @@ def structural_findings(s, conn, info, cache, planned_cols, planned_indexes, nam
     known_table = existing or name in planned
     col = column_request(s)
     idx = index_request(s)
+    prop = column_properties.parse(s.sql) if s.kind in column_properties.KINDS else None
+    if prop and known_table:
+        findings.extend(column_properties.inspect(conn,info,cols,planned_cols,name,prop))
     if col and known_table:
         cname, wanted = col
         previous = planned_cols.get((name,cname))
@@ -562,7 +573,8 @@ def dry_run(conn, args, m, key, role):
                     continue
                 finding_counts[code] += 1
                 if code in ('COLUNA_REPETIDA_NO_ARQUIVO','NOME_INDICE_REPETIDO_NO_ARQUIVO',
-                            'COLUNA_ALVO_AUSENTE','COLUNA_INDICE_AUSENTE'):
+                            'COLUNA_ALVO_AUSENTE','COLUNA_INDICE_AUSENTE',
+                            'ALTER_DROP_NOT_NULL_PK'):
                     issues.add(s,code,'.'.join(name),detail)
                 structural_alerts += int(alert)
                 if alert or args.verbose or code in ('ALTER_TYPE_REVISAR','INDICE_UNICO_REVISAR','SEQUENCE_EXISTENTE_REVISAR','IMPACTO_ESTIMADO'):
@@ -597,7 +609,7 @@ def dry_run(conn, args, m, key, role):
         LOG.warning('--locks-only: preflight de objetos existentes DESATIVADO por solicitação explícita.')
     LOG.info('Somente leitura, sem DDL, sem LOCK TABLE, sem escrita de histórico. Fotografia consistente '
              'do catálogo; não simula comandos anteriores nem garante locks futuros. '
-             'Comandos ALTER COLUMN TYPE continuam exigindo revisão de dados.')
+             'ALTER COLUMN TYPE e SET NOT NULL exigem revisão; ausência de NULL não é testada.')
     if not getattr(args,'locks_only',False):
         issues.render(LOG, verbose=args.verbose)
     else:
