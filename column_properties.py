@@ -6,7 +6,7 @@ catálogo: NUNCA lê tuplas da aplicação para provar ausência de NULLs.
 import re
 from dataclasses import dataclass
 
-IDENT = r'(?:\"(?:[^\"]|\"\")+\"|[\w]+)'
+IDENT = r'(?:"(?:[^"]|"")+"|[\w]+)'
 REL = IDENT + r'(?:\s*\.\s*' + IDENT + r')?'
 
 ACTIONS = ('SET NOT NULL', 'DROP NOT NULL', 'DROP DEFAULT')
